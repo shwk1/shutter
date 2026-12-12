@@ -1,4 +1,4 @@
-# Shutter `v1.0.1 "Sora"` — Neo-Win98 Wallpaper Slideshow & Transitions Controller
+# Shutter `v1.1.0 "Hikari"` — Neo-Win98 Wallpaper Slideshow & Transitions Controller
 
 Shutter controla en vivo el plugin de fondos de KDE Plasma 6 `org.nixos.neowin98.wallpaper`. Está escrito en **Python** con **PySide6 (Qt6)** y usa la estética **Neo-Win98**.
 
@@ -7,6 +7,7 @@ Shutter controla en vivo el plugin de fondos de KDE Plasma 6 `org.nixos.neowin98
 - **19 transiciones:** incluye 18 animaciones y corte instantáneo en 4 modos (`single`, `random_all`, `random_pool`, `cycle_pool`). Su vista previa corre a 60 fps sin depender de `AnimationDurationFactor`.
 - **Sincronización vía `inotify`:** aplica cambios en menos de 20 ms sin procesos en reposo. Escribe `config.json` y `command.json` de forma atómica y respalda archivos dañados antes de restaurar valores por defecto.
 - **Monitores, playlists y horarios:** asigna reglas por conector (`Screen.name`) o resolución (`WxH`), filtra fondos con texto o comodines (`*`, `?`) y alterna horarios diurnos y nocturnos.
+- **Verificación de Plasma e integración de escritorio:** detecta al abrir si algún monitor volvió a `org.kde.image`, permite reactivar `org.nixos.neowin98.wallpaper` en un clic e incluye icono SVG Neo-Win98 (`assets/shutter.svg`).
 
 ## Uso en NixOS
 

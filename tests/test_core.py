@@ -1,4 +1,4 @@
-"""Unit, CLI fast-path, and offscreen GUI regression tests for Shutter v1.0.1 Sora."""
+"""Unit, CLI fast-path, and offscreen GUI regression tests for Shutter v1.1.0 Hikari."""
 
 from __future__ import annotations
 
@@ -347,8 +347,8 @@ def test_gui_rules_rename_delete_and_close_event_flushes(
         ],
     )
     win = MainWindow(cfg, startup_notice="respaldo de prueba")
-    assert __version__ == "1.0.1" and __codename__ == "Sora"
-    assert "Sora" in win.windowTitle()
+    assert __version__ == "1.1.0" and __codename__ == "Hikari"
+    assert "Hikari" in win.windowTitle()
     assert "respaldo de prueba" in win.statusBar().currentMessage()
     assert not win.tab_general.plugin_banner.isHidden()
     assert "org.kde.image" in win.tab_general.lbl_plugin_warn.text()
