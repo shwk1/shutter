@@ -58,6 +58,7 @@ class GeneralTab(QWidget):
     changed = Signal()
     folder_changed = Signal()
     command_requested = Signal(str)  # "next" | "pause" | "resume" | "reload"
+    activate_plugin_requested = Signal()
 
     def __init__(self, config: ShutterConfig, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -97,6 +98,18 @@ class GeneralTab(QWidget):
         live_lay.addStretch(1)
         live_lay.addWidget(self.lbl_status)
         root.addWidget(live_box)
+
+        self.plugin_banner = QGroupBox("Plugin inactivo en Plasma")
+        banner_lay = QHBoxLayout(self.plugin_banner)
+        self.lbl_plugin_warn = QLabel("")
+        self.lbl_plugin_warn.setWordWrap(True)
+        self.btn_activate_plugin = QPushButton("Activar plugin en Plasma")
+        self.btn_activate_plugin.setProperty("primary", True)
+        self.btn_activate_plugin.clicked.connect(self.activate_plugin_requested.emit)
+        banner_lay.addWidget(self.lbl_plugin_warn, 1)
+        banner_lay.addWidget(self.btn_activate_plugin)
+        self.plugin_banner.setVisible(False)
+        root.addWidget(self.plugin_banner)
 
         form_box = QGroupBox("Carpeta y rotación automática")
         form = QFormLayout(form_box)
@@ -210,6 +223,19 @@ class GeneralTab(QWidget):
         self._update_media_summary()
         self._update_pause_ui()
         self.command_requested.emit("reload")
+
+    def set_plasma_plugin_warning(self, inactive_plugins: list[str]) -> None:
+        if not inactive_plugins:
+            self.plugin_banner.setVisible(False)
+            return
+        names = ", ".join(sorted(set(inactive_plugins)))
+        count = len(inactive_plugins)
+        subject = "1 monitor usa" if count == 1 else f"{count} monitores usan"
+        self.lbl_plugin_warn.setText(
+            f"{subject} {names} en vez de org.nixos.neowin98.wallpaper. "
+            "Los cambios no se verán hasta reactivarlo."
+        )
+        self.plugin_banner.setVisible(True)
 
     def _toggle_pause(self) -> None:
         self._config.paused = not self._config.paused

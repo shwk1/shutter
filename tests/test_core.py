@@ -13,6 +13,9 @@ import pytest
 
 from shutter import __codename__, __version__
 from shutter.core.ipc import (
+    WALLPAPER_PLUGIN_ID,
+    activate_plasma_wallpaper_plugin,
+    find_inactive_plasma_desktops,
     load_config,
     load_config_with_notice,
     save_config,
@@ -246,6 +249,72 @@ def test_schedule_overnight_resolution() -> None:
     assert resolve_active_schedule(rules, now=datetime(2026, 12, 12, 3, 15)).name == "Noche"
 
 
+def test_plasma_desktop_detection_and_activation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    appletsrc = tmp_path / "plasma-org.kde.plasma.desktop-appletsrc"
+    appletsrc.write_text(
+        "\n".join(
+            [
+                "[Containments][1]",
+                "lastScreen=0",
+                "plugin=org.kde.plasma.folder",
+                "wallpaperplugin=org.kde.image",
+                "",
+                "[Containments][2]",
+                "lastScreen=1",
+                "plugin=org.kde.plasma.folder",
+                f"wallpaperplugin={WALLPAPER_PLUGIN_ID}",
+                "",
+                "[Containments][3]",
+                "lastScreen=-1",
+                "plugin=org.kde.desktopcontainment",
+                "wallpaperplugin=org.kde.image",
+                "",
+                "[Containments][174]",
+                "lastScreen=0",
+                "plugin=org.kde.panel",
+                "wallpaperplugin=org.kde.image",
+                "",
+                "[Containments][174][Applets][177]",
+                "plugin=org.kde.plasma.systemtray",
+                "wallpaperplugin=org.kde.image",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    assert find_inactive_plasma_desktops(appletsrc) == ["org.kde.image"]
+    assert find_inactive_plasma_desktops(tmp_path / "missing") == []
+
+    # Missing qdbus returns (False, ...)
+    import shutil
+
+    monkeypatch.setattr(shutil, "which", lambda _cmd: None)
+    ok_missing, msg_missing = activate_plasma_wallpaper_plugin()
+    assert not ok_missing and "qdbus" in msg_missing
+
+    # Mocked qdbus invocation passes evaluateScript with expected plugin id
+    seen_cmd: list[str] = []
+
+    def fake_run(cmd: list[str], **_kwargs):  # type: ignore[no-untyped-def]
+        seen_cmd.extend(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(shutil, "which", lambda cmd: "/usr/bin/qdbus" if cmd == "qdbus" else None)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    ok, _msg = activate_plasma_wallpaper_plugin()
+    assert ok is True
+    assert seen_cmd[:4] == [
+        "/usr/bin/qdbus",
+        "org.kde.plasmashell",
+        "/PlasmaShell",
+        "org.kde.PlasmaShell.evaluateScript",
+    ]
+    assert WALLPAPER_PLUGIN_ID in seen_cmd[4]
+
+
 def test_gui_rules_rename_delete_and_close_event_flushes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -254,10 +323,18 @@ def test_gui_rules_rename_delete_and_close_event_flushes(
 
     from PySide6.QtWidgets import QApplication
 
+    from shutter.gui.app import _load_app_icon
     from shutter.gui.main_window import MainWindow
 
     app = QApplication.instance() or QApplication([])
     assert app is not None
+    assert not _load_app_icon().isNull()
+
+    # Inactive Plasma plugin in appletsrc must surface warning banner on startup
+    (tmp_path / "plasma-org.kde.plasma.desktop-appletsrc").write_text(
+        "[Containments][1]\nlastScreen=0\nplugin=org.kde.plasma.folder\nwallpaperplugin=org.kde.image\n",
+        encoding="utf-8",
+    )
 
     cfg = ShutterConfig(
         folder_path=str(tmp_path),
@@ -273,6 +350,17 @@ def test_gui_rules_rename_delete_and_close_event_flushes(
     assert __version__ == "1.0.1" and __codename__ == "Sora"
     assert "Sora" in win.windowTitle()
     assert "respaldo de prueba" in win.statusBar().currentMessage()
+    assert not win.tab_general.plugin_banner.isHidden()
+    assert "org.kde.image" in win.tab_general.lbl_plugin_warn.text()
+
+    # Clicking "Activar plugin en Plasma" hides the banner and sends reload
+    import shutter.gui.main_window as mw_mod
+
+    monkeypatch.setattr(mw_mod, "activate_plasma_wallpaper_plugin", lambda: (True, "ok"))
+    win.tab_general.btn_activate_plugin.click()
+    assert win.tab_general.plugin_banner.isHidden()
+    cmd_after = json.loads((tmp_path / "shutter" / "command.json").read_text(encoding="utf-8"))
+    assert cmd_after["action"] == "reload"
 
     # Clearing edit_pl_name mid-edit must NOT synthesize a bogus name or break schedule links
     win.tab_rules.edit_pl_name.setText("")

@@ -16,7 +16,13 @@ from PySide6.QtWidgets import (
 )
 
 from shutter import __codename__, __version__
-from shutter.core.ipc import config_file_path, save_config, send_command
+from shutter.core.ipc import (
+    activate_plasma_wallpaper_plugin,
+    config_file_path,
+    find_inactive_plasma_desktops,
+    save_config,
+    send_command,
+)
 from shutter.core.schema import ShutterConfig
 from shutter.gui.tabs import GeneralTab, MonitorsTab, RulesTab, TransitionsTab
 from shutter.gui.theme import apply_neo_win98_theme
@@ -46,6 +52,7 @@ class MainWindow(QMainWindow):
             self._set_status(f"Aviso: {startup_notice}")
         else:
             self._set_status(f"Listo — configuración en {config_file_path()}")
+        self._check_plasma_plugin(update_status=not bool(startup_notice))
 
     def _build_menu(self) -> None:
         mb = self.menuBar()
@@ -102,6 +109,7 @@ class MainWindow(QMainWindow):
         self.tab_general.changed.connect(self._on_config_changed)
         self.tab_general.folder_changed.connect(self._on_folder_changed)
         self.tab_general.command_requested.connect(self._send_cmd)
+        self.tab_general.activate_plugin_requested.connect(self._activate_plasma_plugin)
         self.tab_transitions.changed.connect(self._on_config_changed)
         self.tab_monitors.changed.connect(self._on_config_changed)
         self.tab_monitors.command_requested.connect(self._send_cmd)
@@ -148,6 +156,28 @@ class MainWindow(QMainWindow):
         self._dirty = False
         self._set_status(f"Guardado y aplicado en vivo → {path}")
 
+    def _check_plasma_plugin(self, *, update_status: bool = False) -> None:
+        inactive = find_inactive_plasma_desktops()
+        self.tab_general.set_plasma_plugin_warning(inactive)
+        if inactive and update_status:
+            self._set_status(
+                "Aviso: org.nixos.neowin98.wallpaper no está activo en Plasma (usa el botón para reactivarlo)"
+            )
+
+    def _activate_plasma_plugin(self) -> None:
+        ok, msg = activate_plasma_wallpaper_plugin()
+        if not ok:
+            self._set_status(f"No se pudo activar el plugin: {msg}")
+            return
+        self.tab_general.set_plasma_plugin_warning([])
+        if self._dirty:
+            self._autosave_timer.stop()
+            self.tab_rules.flush_pending_edits()
+            save_config(self._config)
+            self._dirty = False
+        send_command("reload", monitor="all")
+        self._set_status("Plugin activado en Plasma y recargado")
+
     def _send_cmd(self, action: str, monitor: str = "all") -> None:
         self.tab_rules.flush_pending_edits()
         if self._dirty:
@@ -155,6 +185,8 @@ class MainWindow(QMainWindow):
             save_config(self._config)
             self._dirty = False
         send_command(action, monitor=monitor)
+        if action == "reload":
+            self._check_plasma_plugin(update_status=False)
         self._set_status(f"Comando enviado al plugin: {action} (monitor: {monitor})")
 
     def _switch_theme(self, mode: str) -> None:

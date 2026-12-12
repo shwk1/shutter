@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
+import subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -13,6 +15,9 @@ from typing import Any
 from shutter.core.schema import ShutterConfig
 
 VALID_ACTIONS = {"next", "pause", "resume", "reload"}
+WALLPAPER_PLUGIN_ID = "org.nixos.neowin98.wallpaper"
+_DESKTOP_CONTAINMENT_RE = re.compile(r"^\[Containments\]\[(\d+)\]$")
+_DESKTOP_PLUGINS = {"org.kde.plasma.folder", "org.kde.desktopcontainment"}
 _last_command_id: int = 0
 
 
@@ -120,3 +125,87 @@ def send_command(
     _atomic_write_json(target, payload)
     _touch_notify_tick(target.parent)
     return payload
+
+
+def plasma_appletsrc_path() -> Path:
+    base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    return base / "plasma-org.kde.plasma.desktop-appletsrc"
+
+
+def find_inactive_plasma_desktops(
+    appletsrc_path: Path | None = None,
+    *,
+    expected_plugin: str = WALLPAPER_PLUGIN_ID,
+) -> list[str]:
+    """Return active Plasma desktop wallpaper plugins that differ from expected_plugin."""
+    target = appletsrc_path or plasma_appletsrc_path()
+    if not target.is_file():
+        return []
+    try:
+        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+
+    desktops: dict[str, dict[str, str]] = {}
+    current_id: str | None = None
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("["):
+            match = _DESKTOP_CONTAINMENT_RE.match(line)
+            current_id = match.group(1) if match else None
+            if current_id is not None:
+                desktops.setdefault(current_id, {})
+            continue
+        if current_id is not None and "=" in line:
+            key, val = line.split("=", 1)
+            desktops[current_id][key.strip()] = val.strip()
+
+    inactive: list[str] = []
+    for entry in desktops.values():
+        if entry.get("plugin") not in _DESKTOP_PLUGINS:
+            continue
+        if entry.get("lastScreen") == "-1":
+            continue
+        wp_plugin = entry.get("wallpaperplugin", "org.kde.image")
+        if wp_plugin != expected_plugin:
+            inactive.append(wp_plugin)
+    return inactive
+
+
+def activate_plasma_wallpaper_plugin(
+    plugin_id: str = WALLPAPER_PLUGIN_ID,
+) -> tuple[bool, str]:
+    """Switch all Plasma desktops to plugin_id via org.kde.PlasmaShell.evaluateScript."""
+    qdbus_bin = shutil.which("qdbus6") or shutil.which("qdbus")
+    if not qdbus_bin:
+        return False, "no se encontró qdbus ni qdbus6 en PATH"
+
+    quoted_id = json.dumps(plugin_id)
+    script = (
+        "for (const d of desktops()) { "
+        f"if (d.wallpaperPlugin !== {quoted_id}) {{ d.wallpaperPlugin = {quoted_id}; }} "
+        "}"
+    )
+    try:
+        res = subprocess.run(
+            [
+                qdbus_bin,
+                "org.kde.plasmashell",
+                "/PlasmaShell",
+                "org.kde.PlasmaShell.evaluateScript",
+                script,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout).strip() or f"código de salida {res.returncode}"
+        return False, err
+    return True, f"Plugin {plugin_id} activado en Plasma"
