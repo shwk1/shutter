@@ -246,6 +246,67 @@ def test_ipc_load_config_oserror_paths(
     assert notice_err is None
 
 
+def test_ipc_plasma_detection_oserror_and_activation_contracts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    appletsrc = tmp_path / "plasma-org.kde.plasma.desktop-appletsrc"
+    appletsrc.write_text("[Containments][1]\nplugin=org.kde.plasma.folder\n", encoding="utf-8")
+
+    # Unreadable appletsrc returns [] cleanly (kills except->pass and return->None)
+    monkeypatch.setattr(
+        Path, "read_text", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("eacces"))
+    )
+    assert ipc.find_inactive_plasma_desktops(appletsrc) == []
+
+    # Verify subprocess.run safety kwargs (capture_output, text, timeout=5, check=False)
+    monkeypatch.setattr(shutil, "which", lambda cmd: "/usr/bin/qdbus6" if cmd == "qdbus6" else None)
+    seen_kwargs: dict[str, object] = {}
+
+    def ok_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen_kwargs.update(kwargs)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", ok_run)
+    ok, msg = ipc.activate_plasma_wallpaper_plugin()
+    assert ok is True and ipc.WALLPAPER_PLUGIN_ID in msg
+    assert seen_kwargs == {
+        "capture_output": True,
+        "text": True,
+        "timeout": 5,
+        "check": False,
+    }
+
+    # Timeout / SubprocessError returns (False, reason)
+    def timeout_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(cmd, 5)
+
+    monkeypatch.setattr(subprocess, "run", timeout_run)
+    ok_to, msg_to = ipc.activate_plasma_wallpaper_plugin()
+    assert ok_to is False and "timed out" in msg_to
+
+    # Non-zero exit code: stderr priority, stdout fallback, exit-code fallback
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 2, stdout="out", stderr="dbus err\n"),
+    )
+    assert ipc.activate_plasma_wallpaper_plugin() == (False, "dbus err")
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 3, stdout="out err\n", stderr=""),
+    )
+    assert ipc.activate_plasma_wallpaper_plugin() == (False, "out err")
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 4, stdout="", stderr=""),
+    )
+    assert ipc.activate_plasma_wallpaper_plugin() == (False, "código de salida 4")
+
+
 # =============================================================================
 # media.py animated filter, substring pattern, OSError, and minute-exact schedules
 # =============================================================================
