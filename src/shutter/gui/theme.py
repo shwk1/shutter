@@ -1,4 +1,4 @@
-"""Neo-Win98 visual theme for Qt6/PySide6 matching KDE Plasma Win98Classic & Win98Dark."""
+"""Neo-Win98 Qt6 theme matching KDE Plasma Win98Classic and Win98Dark."""
 
 from __future__ import annotations
 

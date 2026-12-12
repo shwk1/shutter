@@ -12,7 +12,7 @@ TRANSITION_TYPES: tuple[tuple[str, str], ...] = (
     ("none", "Ninguna (corte instantáneo)"),
     ("crossfade", "Crossfade (fundido cruzado)"),
     ("fade_black", "Fade a negro"),
-    ("fade_white", "Flash / Fade a blanco"),
+    ("fade_white", "Fade a blanco"),
     ("slide_left", "Slide izquierda"),
     ("slide_right", "Slide derecha"),
     ("slide_up", "Slide arriba"),
@@ -25,9 +25,9 @@ TRANSITION_TYPES: tuple[tuple[str, str], ...] = (
     ("wipe_up", "Cortina vertical (abajo → arriba)"),
     ("split_horizontal", "Telón horizontal (desde el centro)"),
     ("split_vertical", "Telón vertical (desde el centro)"),
-    ("zoom_fade", "Zoom In suave + fundido"),
-    ("zoom_out_fade", "Zoom Out suave + fundido"),
-    ("spin_fade", "Giro sutil + Zoom + fundido"),
+    ("zoom_fade", "Zoom in + fundido"),
+    ("zoom_out_fade", "Zoom out + fundido"),
+    ("spin_fade", "Giro + zoom + fundido"),
 )
 
 # Backwards-compatible aliases from v0.1.0
@@ -39,7 +39,7 @@ VALID_TRANSITIONS = {k for k, _ in TRANSITION_TYPES}
 ANIMATED_TRANSITIONS: tuple[str, ...] = tuple(k for k, _ in TRANSITION_TYPES if k != "none")
 
 TRANSITION_MODES: tuple[tuple[str, str], ...] = (
-    ("single", "Transición fija (una sola)"),
+    ("single", "Transición fija"),
     ("random_all", "Todas aleatorias (18 animaciones)"),
     ("random_pool", "Aleatorias entre seleccionadas"),
     ("cycle_pool", "Ciclar en orden entre seleccionadas"),
@@ -157,7 +157,7 @@ class Playlist:
     name: str
     folder_path: str = ""
     media_kind: str = "all"  # "all" | "images" | "animated"
-    include_pattern: str = ""  # comma-separated substrings/globs
+    include_pattern: str = ""  # comma-separated substrings or globs
     files: list[str] = field(default_factory=list)  # explicit basenames or paths
 
     def to_dict(self) -> dict[str, Any]:

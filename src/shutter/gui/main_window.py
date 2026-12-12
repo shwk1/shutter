@@ -88,7 +88,7 @@ class MainWindow(QMainWindow):
         self.tab_monitors = MonitorsTab(self._config)
         self.tab_rules = RulesTab(self._config)
 
-        self.tabs.addTab(self.tab_general, "1. General y Control")
+        self.tabs.addTab(self.tab_general, "1. Control y rotación")
         self.tabs.addTab(self.tab_transitions, "2. Transiciones")
         self.tabs.addTab(self.tab_monitors, "3. Monitores")
         self.tabs.addTab(self.tab_rules, "4. Playlists y Horarios")

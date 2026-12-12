@@ -1,31 +1,32 @@
 # Shutter `v1.0.1 "Sora"` — Neo-Win98 Wallpaper Slideshow & Transitions Controller
 
-App de escritorio **Python + PySide6 (Qt6)** con estética **Neo-Win98** para gobernar en vivo el plugin de KDE Plasma 6 `org.nixos.neowin98.wallpaper` sin sobrecargar `kabe98`.
+Shutter controla en vivo el plugin de fondos de KDE Plasma 6 `org.nixos.neowin98.wallpaper`. Está escrito en **Python** con **PySide6 (Qt6)** y usa la estética **Neo-Win98**.
 
-## Características principales
+## Capacidades
 
-- **19 transiciones** (18 animaciones + corte instantáneo) con 4 modos (`single`, `random_all`, `random_pool`, `cycle_pool`) y vista previa interactiva a 60 fps independiente de `AnimationDurationFactor`.
-- **Sincronización en vivo vía `inotify`** (`<20 ms` de latencia, cero forks en reposo) con escritura atómica de `config.json` / `command.json` y recuperación automática ante configuración dañada.
-- **Control por monitor** (`Screen.name` con respaldo por resolución `WxH`), **playlists con filtros/globs** y **horarios Día/Noche** (incluyendo rangos nocturnos).
+- **19 transiciones:** incluye 18 animaciones y corte instantáneo en 4 modos (`single`, `random_all`, `random_pool`, `cycle_pool`). Su vista previa corre a 60 fps sin depender de `AnimationDurationFactor`.
+- **Sincronización vía `inotify`:** aplica cambios en menos de 20 ms sin procesos en reposo. Escribe `config.json` y `command.json` de forma atómica y respalda archivos dañados antes de restaurar valores por defecto.
+- **Monitores, playlists y horarios:** asigna reglas por conector (`Screen.name`) o resolución (`WxH`), filtra fondos con texto o comodines (`*`, `?`) y alterna horarios diurnos y nocturnos.
 
-## Cómo ejecutarlo en NixOS
+## Uso en NixOS
 
 ```bash
 ./shutter.sh
 ```
 
-Opciones CLI (con *fast-path* instantáneo `<10 ms` en `shutter.sh` para atajos globales de Plasma; acepta `--command` y `--monitor` en cualquier orden):
-- `./shutter.sh --command next` (siguiente fondo en todos los monitores)
-- `./shutter.sh --command next --monitor DP-1` (solo en un monitor)
-- `./shutter.sh --command pause` / `--command resume` / `--command reload`
-- `./shutter.sh --theme light|dark|auto`
-- `./shutter.sh --version`
+El lanzador `shutter.sh` ejecuta `--command` en menos de 10 ms para atajos globales de Plasma y acepta `--command` y `--monitor` en cualquier orden:
+
+- `./shutter.sh --command next`: avanza al siguiente fondo en todos los monitores.
+- `./shutter.sh --command next --monitor DP-1`: avanza al siguiente fondo solo en `DP-1`.
+- `./shutter.sh --command pause` | `resume` | `reload`: pausa, reanuda o recarga el plugin.
+- `./shutter.sh --theme light|dark|auto`: selecciona el tema visual.
+- `./shutter.sh --version`: muestra la versión instalada.
 
 ## Rutas XDG
 
-- **Configuración en vivo:** `~/.config/shutter/config.json`
-- **Comandos en vivo al plugin:** `~/.config/shutter/command.json`
+- **Configuración:** `~/.config/shutter/config.json`
+- **Comandos en vivo:** `~/.config/shutter/command.json`
 
-## Activar las transiciones en Plasma 6
+## Activación del plugin en Plasma 6
 
-Los cambios del plugin están en `/home/shwki/nixos-config/modules/plasma-wallpaper-win98/`. Aplica tu configuración de NixOS (`sudo nixos-rebuild switch`) y reinicia `plasma-plasmashell` cuando quieras activar las capas A/B y la lectura en vivo de Shutter.
+El código del plugin vive en `~/nixos-config/modules/plasma-wallpaper-win98/`. Aplica tu configuración con `sudo nixos-rebuild switch` y reinicia `plasma-plasmashell` para activar las capas A/B y la lectura en vivo.

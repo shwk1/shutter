@@ -3,7 +3,7 @@ set -euo pipefail
 export PATH="/run/current-system/sw/bin:$HOME/.nix-profile/bin:/etc/profiles/per-user/${USER:-$(id -un)}/bin:${PATH:-/usr/bin:/bin}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# Ultra-fast path (<10ms) for global hotkeys:
+# Fast path (<10 ms) for global hotkeys:
 #   ./shutter.sh --command next|pause|resume|reload [--monitor KEY]
 ACTION=""
 MONITOR="all"

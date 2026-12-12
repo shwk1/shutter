@@ -1,4 +1,4 @@
-"""Interactive QPainter canvas that previews all 19 wallpaper transitions in real time."""
+"""QPainter canvas that previews all 19 wallpaper transitions at 60 fps."""
 
 from __future__ import annotations
 
@@ -110,7 +110,7 @@ class TransitionPreviewWidget(QWidget):
     def cycle_samples(self) -> None:
         if len(self._samples) >= 2:
             self._sample_index = (self._sample_index + 1) % len(self._samples)
-            # Reuse current B as outgoing A and decode only 1 new sample
+            # Reuse current B as outgoing A and decode only one new sample
             self._pixmap_a, self._label_a = self._pixmap_b, self._label_b
             self._pixmap_b, self._label_b = self._load_pixmap_or_fallback(
                 self._sample_index + 1, self._pixmap_b

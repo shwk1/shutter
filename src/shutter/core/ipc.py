@@ -56,7 +56,7 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
 
 
 def _touch_notify_tick(directory: Path) -> None:
-    """Rotate a tiny .tick file so QML FolderListModel wakes up instantly via inotify."""
+    """Rotate a .tick marker file to notify QML FolderListModel via inotify."""
     tick_name = f"seq-{time.time_ns()}.tick"
     new_tick = directory / tick_name
     new_tick.write_bytes(b"")
@@ -69,7 +69,7 @@ def _touch_notify_tick(directory: Path) -> None:
 
 
 def load_config_with_notice(path: Path | None = None) -> tuple[ShutterConfig, str | None]:
-    """Load config.json and return an optional user-facing warning if recovered from corruption."""
+    """Load config.json, backing up and resetting corrupt files with a notice."""
     target = path or config_file_path()
     if not target.is_file():
         return ShutterConfig(), None

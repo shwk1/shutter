@@ -1,4 +1,4 @@
-"""The 4 main tabs of Shutter: General/Live, Transitions, Monitors, and Playlists/Schedules."""
+"""Four main tabs of Shutter: Control, Transitions, Monitors, and Playlists and Schedules."""
 
 from __future__ import annotations
 
@@ -53,7 +53,7 @@ def _set_combo_by_data(combo: QComboBox, value: str) -> None:
 
 
 class GeneralTab(QWidget):
-    """Tab 1: Live slideshow controls + base folder/timer/playback settings."""
+    """Tab 1: Live slideshow controls, folder selection, timer, and playback settings."""
 
     changed = Signal()
     folder_changed = Signal()
@@ -144,7 +144,7 @@ class GeneralTab(QWidget):
         form.addRow("Orden:", self.chk_random)
 
         self.chk_pause_max = QCheckBox(
-            "Pausar GIF/video cuando haya una ventana maximizada o pantalla completa"
+            "Pausar GIF y video con ventanas maximizadas o en pantalla completa"
         )
         self.chk_pause_max.toggled.connect(self._on_edited)
         form.addRow("Rendimiento:", self.chk_pause_max)
@@ -310,7 +310,9 @@ class TransitionsTab(QWidget):
         self.combo_easing.currentIndexChanged.connect(lambda: self._on_edited(trigger=True))
         form.addRow("Curva:", self.combo_easing)
 
-        lbl_note = QLabel("Nota: las animaciones aplican a imágenes estáticas (GIF y video cambian directo).")
+        lbl_note = QLabel(
+            "Las animaciones solo aplican a imágenes estáticas; GIF y video cambian sin animación."
+        )
         lbl_note.setWordWrap(True)
         form.addRow("", lbl_note)
 
@@ -494,7 +496,7 @@ class MonitorsTab(QWidget):
         left = QWidget()
         left_lay = QVBoxLayout(left)
         left_lay.setContentsMargins(0, 0, 0, 0)
-        left_lay.addWidget(QLabel("Monitores detectados / configurados:"))
+        left_lay.addWidget(QLabel("Monitores:"))
         self.list_monitors = QListWidget()
         self.list_monitors.currentItemChanged.connect(self._on_monitor_selected)
         left_lay.addWidget(self.list_monitors, 1)
@@ -509,7 +511,7 @@ class MonitorsTab(QWidget):
         self.lbl_mon_key = QLabel("—")
         form.addRow("Identificador:", self.lbl_mon_key)
 
-        self.chk_override = QCheckBox("Usar configuración independiente en este monitor")
+        self.chk_override = QCheckBox("Usar ajustes propios en este monitor")
         self.chk_override.toggled.connect(self._on_edited)
         form.addRow("Override:", self.chk_override)
 
@@ -695,7 +697,7 @@ class RulesTab(QWidget):
         root = QVBoxLayout(self)
         split = QSplitter(Qt.Orientation.Horizontal)
 
-        pl_box = QGroupBox("Playlists / Filtros")
+        pl_box = QGroupBox("Playlists y filtros")
         pl_lay = QVBoxLayout(pl_box)
         self.list_playlists = QListWidget()
         self.list_playlists.currentRowChanged.connect(self._on_playlist_selected)
@@ -728,7 +730,7 @@ class RulesTab(QWidget):
         pl_btns.addWidget(btn_del_pl)
         pl_lay.addLayout(pl_btns)
 
-        sc_box = QGroupBox("Horarios (Día / Noche)")
+        sc_box = QGroupBox("Horarios")
         sc_lay = QVBoxLayout(sc_box)
         self.list_schedules = QListWidget()
         self.list_schedules.currentRowChanged.connect(self._on_schedule_selected)

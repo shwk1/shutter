@@ -1,4 +1,4 @@
-"""Counter-mutant reinforcement tests targeting boundary, state, and error-path invariants."""
+"""Boundary, state, and error-path tests for Shutter core modules."""
 
 from __future__ import annotations
 
