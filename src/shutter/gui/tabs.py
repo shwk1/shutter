@@ -83,7 +83,7 @@ class GeneralTab(QWidget):
         self.btn_pause_toggle.clicked.connect(self._toggle_pause)
 
         self.btn_reload = QPushButton("Recargar plugin")
-        self.btn_reload.clicked.connect(lambda: self.command_requested.emit("reload"))
+        self.btn_reload.clicked.connect(self._on_reload_clicked)
 
         self.lbl_status = QLabel("Estado: Activo")
         self.lbl_status.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
@@ -199,6 +199,11 @@ class GeneralTab(QWidget):
         self.lbl_media_count.setText(
             f"{len(files)} archivos ({imgs} imágenes, {gifs} GIF, {vids} videos)"
         )
+
+    def _on_reload_clicked(self) -> None:
+        self._update_media_summary()
+        self._update_pause_ui()
+        self.command_requested.emit("reload")
 
     def _toggle_pause(self) -> None:
         self._config.paused = not self._config.paused
