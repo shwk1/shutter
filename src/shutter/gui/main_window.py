@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QTimer
-from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtGui import QAction, QCloseEvent, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -23,7 +23,9 @@ from shutter.gui.theme import apply_neo_win98_theme
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, config: ShutterConfig) -> None:
+    def __init__(
+        self, config: ShutterConfig, *, startup_notice: str | None = None
+    ) -> None:
         super().__init__()
         self._config = config
         self._dirty = False
@@ -40,7 +42,10 @@ class MainWindow(QMainWindow):
 
         self._build_menu()
         self._build_body()
-        self._set_status(f"Listo — configuración en {config_file_path()}")
+        if startup_notice:
+            self._set_status(f"Aviso: {startup_notice}")
+        else:
+            self._set_status(f"Listo — configuración en {config_file_path()}")
 
     def _build_menu(self) -> None:
         mb = self.menuBar()
@@ -95,6 +100,7 @@ class MainWindow(QMainWindow):
             self.addAction(act)
 
         self.tab_general.changed.connect(self._on_config_changed)
+        self.tab_general.folder_changed.connect(self._on_folder_changed)
         self.tab_general.command_requested.connect(self._send_cmd)
         self.tab_transitions.changed.connect(self._on_config_changed)
         self.tab_monitors.changed.connect(self._on_config_changed)
@@ -127,17 +133,23 @@ class MainWindow(QMainWindow):
         self.tab_general.refresh_playlists()
         self.tab_monitors.refresh_playlists()
 
+    def _on_folder_changed(self) -> None:
+        self.tab_transitions.reload_samples()
+        self.tab_rules.refresh_matches()
+
     def _on_config_changed(self) -> None:
         self._dirty = True
         self._autosave_timer.start()
 
     def _apply_live(self) -> None:
+        self._autosave_timer.stop()
         path = save_config(self._config)
         self._dirty = False
         self._set_status(f"Guardado y aplicado en vivo → {path}")
 
     def _send_cmd(self, action: str, monitor: str = "all") -> None:
         if self._dirty:
+            self._autosave_timer.stop()
             save_config(self._config)
             self._dirty = False
         send_command(action, monitor=monitor)
@@ -149,3 +161,8 @@ class MainWindow(QMainWindow):
         if isinstance(app, QApplication):
             apply_neo_win98_theme(app, mode=mode)
         self._on_config_changed()
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        if self._dirty:
+            self._apply_live()
+        super().closeEvent(event)

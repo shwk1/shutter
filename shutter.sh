@@ -9,13 +9,19 @@ if [ "${1:-}" = "--command" ] && [ -n "${2:-}" ]; then
   if [ "${3:-}" = "--monitor" ] && [ -n "${4:-}" ]; then
     MONITOR="$4"
   fi
+  if [[ ! "$MONITOR" =~ ^[A-Za-z0-9_.:-]+$ ]]; then
+    echo "Invalid --monitor value: $MONITOR" >&2
+    exit 2
+  fi
   case "$ACTION" in
     next|pause|resume|reload)
       CFG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/shutter"
       mkdir -p "$CFG_DIR"
       NOW_NS="$(date +%s%N)"
+      # Microseconds stay below JS Number.MAX_SAFE_INTEGER (2^53 - 1)
+      NOW_US="$((NOW_NS / 1000))"
       TMP_CMD="$CFG_DIR/.command.json.$$"
-      printf '{\n  "id": %s,\n  "action": "%s",\n  "monitor": "%s"\n}\n' "$NOW_NS" "$ACTION" "$MONITOR" > "$TMP_CMD"
+      printf '{\n  "id": %s,\n  "action": "%s",\n  "monitor": "%s"\n}\n' "$NOW_US" "$ACTION" "$MONITOR" > "$TMP_CMD"
       mv -f "$TMP_CMD" "$CFG_DIR/command.json"
       TICK="$CFG_DIR/seq-${NOW_NS}.tick"
       : > "$TICK"

@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from shutter.core.media import (
+    detect_media_kind,
     filter_for_playlist,
     list_media_files,
     resolve_active_schedule,
@@ -55,16 +56,18 @@ class GeneralTab(QWidget):
     """Tab 1: Live slideshow controls + base folder/timer/playback settings."""
 
     changed = Signal()
+    folder_changed = Signal()
     command_requested = Signal(str)  # "next" | "pause" | "resume" | "reload"
 
     def __init__(self, config: ShutterConfig, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._config = config
         self._loading = False
+        self._last_folder = config.folder_path
         self._scan_timer = QTimer(self)
         self._scan_timer.setSingleShot(True)
         self._scan_timer.setInterval(250)
-        self._scan_timer.timeout.connect(self._update_media_summary)
+        self._scan_timer.timeout.connect(self._on_folder_debounced)
         self._build_ui()
         self.load_from_config()
 
@@ -187,14 +190,17 @@ class GeneralTab(QWidget):
             extra = f" | Regla activa: {rule.name}" if rule else ""
             self.lbl_status.setText(f"Estado: Activo{extra}")
 
+    def _on_folder_debounced(self) -> None:
+        self._update_media_summary()
+        cur = self._config.folder_path
+        if cur != self._last_folder:
+            self._last_folder = cur
+            self.folder_changed.emit()
+
     def _update_media_summary(self) -> None:
         files = list_media_files(self.edit_folder.text().strip())
-        imgs = sum(
-            1
-            for p in files
-            if p.suffix.lower() not in {".gif", ".mp4", ".webm", ".mkv", ".mov", ".avi"}
-        )
-        gifs = sum(1 for p in files if p.suffix.lower() == ".gif")
+        imgs = sum(1 for p in files if detect_media_kind(p) == "image")
+        gifs = sum(1 for p in files if detect_media_kind(p) == "gif")
         vids = len(files) - imgs - gifs
         self.lbl_media_count.setText(
             f"{len(files)} archivos ({imgs} imágenes, {gifs} GIF, {vids} videos)"
@@ -574,8 +580,9 @@ class MonitorsTab(QWidget):
         for scr in QGuiApplication.screens():
             geo = scr.geometry()
             res_key = f"{geo.width()}x{geo.height()}"
-            label = f"{scr.name()} ({res_key})"
-            seen.append((res_key, label))
+            mon_key = scr.name().strip() or res_key
+            label = f"{mon_key} ({res_key})" if mon_key != res_key else res_key
+            seen.append((mon_key, label))
 
         for saved_key in self._config.monitors:
             if not any(k == saved_key for k, _ in seen):
@@ -762,18 +769,75 @@ class RulesTab(QWidget):
         self._rebuild_playlist_list()
         self._rebuild_schedule_list()
 
+    def refresh_matches(self) -> None:
+        self._update_playlist_matches()
+
+    def _set_playlist_form_enabled(self, enabled: bool) -> None:
+        for w in (self.edit_pl_name, self.combo_pl_kind, self.edit_pl_pattern):
+            w.setEnabled(enabled)
+        if not enabled:
+            self._loading = True
+            self.edit_pl_name.clear()
+            self.combo_pl_kind.setCurrentIndex(0)
+            self.edit_pl_pattern.clear()
+            self.lbl_pl_matches.setText("0 coincidencias")
+            self._loading = False
+
+    def _set_schedule_form_enabled(self, enabled: bool) -> None:
+        for w in (
+            self.chk_sc_enabled,
+            self.edit_sc_name,
+            self.time_start,
+            self.time_end,
+            self.combo_sc_playlist,
+        ):
+            w.setEnabled(enabled)
+        if not enabled:
+            self._loading = True
+            self.chk_sc_enabled.setChecked(False)
+            self.edit_sc_name.clear()
+            self.combo_sc_playlist.setCurrentIndex(0)
+            self._loading = False
+
+    def _refresh_schedule_playlist_combo(self) -> None:
+        row = self.list_schedules.currentRow()
+        selected_pl = (
+            self._config.schedules[row].playlist_name
+            if 0 <= row < len(self._config.schedules)
+            else str(self.combo_sc_playlist.currentData() or "")
+        )
+        self._loading = True
+        self.combo_sc_playlist.clear()
+        self.combo_sc_playlist.addItem("(Ninguna)", "")
+        for pl in self._config.playlists:
+            self.combo_sc_playlist.addItem(pl.name, pl.name)
+        _set_combo_by_data(self.combo_sc_playlist, selected_pl)
+        self._loading = False
+
+    def _propagate_playlist_rename(self, old_name: str, new_name: str) -> None:
+        if not old_name or old_name == new_name:
+            return
+        if self._config.active_playlist == old_name:
+            self._config.active_playlist = new_name
+        for ov in self._config.monitors.values():
+            if ov.playlist_name == old_name:
+                ov.playlist_name = new_name
+        for sc in self._config.schedules:
+            if sc.playlist_name == old_name:
+                sc.playlist_name = new_name
+
     def _rebuild_playlist_list(self) -> None:
         self._loading = True
         self.list_playlists.clear()
         for pl in self._config.playlists:
             self.list_playlists.addItem(pl.name)
-        self.combo_sc_playlist.clear()
-        self.combo_sc_playlist.addItem("(Ninguna)", "")
-        for pl in self._config.playlists:
-            self.combo_sc_playlist.addItem(pl.name, pl.name)
         self._loading = False
+        self._refresh_schedule_playlist_combo()
         if self.list_playlists.count() > 0:
+            self._set_playlist_form_enabled(True)
             self.list_playlists.setCurrentRow(0)
+        else:
+            self._set_playlist_form_enabled(False)
 
     def _rebuild_schedule_list(self) -> None:
         self._loading = True
@@ -783,7 +847,10 @@ class RulesTab(QWidget):
             self.list_schedules.addItem(f"[{mark}] {sc.name} ({sc.start_time}–{sc.end_time})")
         self._loading = False
         if self.list_schedules.count() > 0:
+            self._set_schedule_form_enabled(True)
             self.list_schedules.setCurrentRow(0)
+        else:
+            self._set_schedule_form_enabled(False)
 
     def _update_playlist_matches(self) -> None:
         row = self.list_playlists.currentRow()
@@ -804,14 +871,17 @@ class RulesTab(QWidget):
     def _delete_playlist(self) -> None:
         row = self.list_playlists.currentRow()
         if 0 <= row < len(self._config.playlists):
-            self._config.playlists.pop(row)
+            removed = self._config.playlists.pop(row)
+            self._propagate_playlist_rename(removed.name, "")
             self._rebuild_playlist_list()
             self.playlists_updated.emit()
             self.changed.emit()
 
     def _on_playlist_selected(self, row: int) -> None:
         if not (0 <= row < len(self._config.playlists)):
+            self._set_playlist_form_enabled(False)
             return
+        self._set_playlist_form_enabled(True)
         pl = self._config.playlists[row]
         self._loading = True
         self.edit_pl_name.setText(pl.name)
@@ -827,9 +897,14 @@ class RulesTab(QWidget):
         if not (0 <= row < len(self._config.playlists)):
             return
         pl = self._config.playlists[row]
-        pl.name = self.edit_pl_name.text().strip() or f"Playlist {row + 1}"
+        old_name = pl.name
+        new_name = self.edit_pl_name.text().strip() or f"Playlist {row + 1}"
+        pl.name = new_name
         pl.media_kind = str(self.combo_pl_kind.currentData() or "all")
         pl.include_pattern = self.edit_pl_pattern.text().strip()
+        if new_name != old_name:
+            self._propagate_playlist_rename(old_name, new_name)
+            self._refresh_schedule_playlist_combo()
         item = self.list_playlists.item(row)
         if item:
             item.setText(pl.name)
@@ -861,7 +936,9 @@ class RulesTab(QWidget):
 
     def _on_schedule_selected(self, row: int) -> None:
         if not (0 <= row < len(self._config.schedules)):
+            self._set_schedule_form_enabled(False)
             return
+        self._set_schedule_form_enabled(True)
         sc = self._config.schedules[row]
         self._loading = True
         self.chk_sc_enabled.setChecked(sc.enabled)

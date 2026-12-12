@@ -5,8 +5,15 @@ from __future__ import annotations
 import random
 from pathlib import Path
 
-from PySide6.QtCore import QEasingCurve, QRect, QRectF, Qt, QVariantAnimation
-from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPixmap
+from PySide6.QtCore import QEasingCurve, QRect, QRectF, QSize, Qt, QVariantAnimation
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QImageReader,
+    QLinearGradient,
+    QPainter,
+    QPixmap,
+)
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
 from shutter.core.media import list_media_files
@@ -70,15 +77,17 @@ class TransitionPreviewWidget(QWidget):
         if not self._samples:
             return fallback, "Muestra sintética"
         path = self._samples[idx % len(self._samples)]
-        pm = QPixmap(str(path))
-        if pm.isNull():
+        reader = QImageReader(str(path))
+        reader.setAutoTransform(True)
+        orig = reader.size()
+        if orig.isValid() and orig.width() > 0 and orig.height() > 0:
+            scaled = orig.scaled(QSize(960, 540), Qt.AspectRatioMode.KeepAspectRatioByExpanding)
+            if scaled.width() < orig.width() and scaled.height() < orig.height():
+                reader.setScaledSize(scaled)
+        img = reader.read()
+        if img.isNull():
             return fallback, path.name
-        return pm.scaled(
-            960,
-            540,
-            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-            Qt.TransformationMode.SmoothTransformation,
-        ), path.name
+        return QPixmap.fromImage(img), path.name
 
     def _load_pair(self) -> None:
         if len(self._samples) >= 2:
@@ -101,7 +110,11 @@ class TransitionPreviewWidget(QWidget):
     def cycle_samples(self) -> None:
         if len(self._samples) >= 2:
             self._sample_index = (self._sample_index + 1) % len(self._samples)
-            self._load_pair()
+            # Reuse current B as outgoing A and decode only 1 new sample
+            self._pixmap_a, self._label_a = self._pixmap_b, self._label_b
+            self._pixmap_b, self._label_b = self._load_pixmap_or_fallback(
+                self._sample_index + 1, self._pixmap_b
+            )
         else:
             self._pixmap_a, self._pixmap_b = self._pixmap_b, self._pixmap_a
             self._label_a, self._label_b = self._label_b, self._label_a

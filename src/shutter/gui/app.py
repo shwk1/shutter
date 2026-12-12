@@ -6,7 +6,7 @@ import sys
 
 from PySide6.QtWidgets import QApplication
 
-from shutter.core.ipc import load_config
+from shutter.core.ipc import load_config_with_notice
 from shutter.gui.main_window import MainWindow
 from shutter.gui.theme import apply_neo_win98_theme
 
@@ -17,10 +17,10 @@ def run_gui(argv: list[str] | None = None, *, theme_mode: str | None = None) -> 
     app.setOrganizationName("NeoWin98")
     app.setDesktopFileName("shutter")
 
-    config = load_config()
+    config, notice = load_config_with_notice()
     effective_theme = theme_mode if theme_mode is not None else config.theme_mode
     apply_neo_win98_theme(app, mode=effective_theme)
 
-    window = MainWindow(config)
+    window = MainWindow(config, startup_notice=notice)
     window.show()
     return app.exec()

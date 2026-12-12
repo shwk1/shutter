@@ -12,16 +12,12 @@ from typing import Any
 
 from shutter.core.schema import ShutterConfig
 
-VALID_ACTIONS = {"next", "pause", "resume", "apply", "reload"}
+VALID_ACTIONS = {"next", "pause", "resume", "reload"}
+_last_command_id: int = 0
 
 
 def config_dir() -> Path:
     base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
-    return base / "shutter"
-
-
-def cache_dir() -> Path:
-    base = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
     return base / "shutter"
 
 
@@ -31,6 +27,16 @@ def config_file_path() -> Path:
 
 def command_file_path() -> Path:
     return config_dir() / "command.json"
+
+
+def _next_command_id_us() -> int:
+    """Strictly monotonic microsecond ID (< 2^53, exact in JS/QML IEEE-754 double)."""
+    global _last_command_id
+    now_us = time.time_ns() // 1000
+    if now_us <= _last_command_id:
+        now_us = _last_command_id + 1
+    _last_command_id = now_us
+    return now_us
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -62,23 +68,29 @@ def _touch_notify_tick(directory: Path) -> None:
                 pass
 
 
-def load_config(path: Path | None = None) -> ShutterConfig:
-    """Load config.json; if corrupted, back it up instead of silently discarding user data."""
+def load_config_with_notice(path: Path | None = None) -> tuple[ShutterConfig, str | None]:
+    """Load config.json and return an optional user-facing warning if recovered from corruption."""
     target = path or config_file_path()
     if not target.is_file():
-        return ShutterConfig()
+        return ShutterConfig(), None
     try:
         raw = json.loads(target.read_text(encoding="utf-8"))
-        return ShutterConfig.from_dict(raw)
+        return ShutterConfig.from_dict(raw), None
     except json.JSONDecodeError:
         backup = target.with_name(f"{target.name}.corrupt.{int(time.time())}")
         try:
             shutil.copy2(target, backup)
+            notice = f"config.json estaba dañado; se restauraron valores por defecto (respaldo: {backup.name})"
         except OSError:
-            pass
-        return ShutterConfig()
+            notice = "config.json estaba dañado; se restauraron valores por defecto"
+        return ShutterConfig(), notice
     except OSError:
-        return ShutterConfig()
+        return ShutterConfig(), None
+
+
+def load_config(path: Path | None = None) -> ShutterConfig:
+    cfg, _ = load_config_with_notice(path)
+    return cfg
 
 
 def save_config(cfg: ShutterConfig, path: Path | None = None) -> Path:
@@ -92,19 +104,16 @@ def send_command(
     action: str,
     *,
     monitor: str = "all",
-    url: str = "",
     path: Path | None = None,
 ) -> dict[str, Any]:
     """Write an atomic command JSON picked up live by the Plasma wallpaper plugin."""
     if action not in VALID_ACTIONS:
         raise ValueError(f"Unsupported command action: {action}")
     payload: dict[str, Any] = {
-        "id": time.time_ns(),
+        "id": _next_command_id_us(),
         "action": action,
         "monitor": monitor or "all",
     }
-    if url:
-        payload["url"] = url
     target = path or command_file_path()
     _atomic_write_json(target, payload)
     _touch_notify_tick(target.parent)

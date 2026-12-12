@@ -88,12 +88,6 @@ def detect_plasma_mode() -> str:
     return "light"
 
 
-def mono_font(size: int = 10) -> QFont:
-    font = QFont("DepartureMono Nerd Font", size)
-    font.setStyleHint(QFont.StyleHint.Monospace)
-    return font
-
-
 def build_palette(t: ThemeTokens) -> QPalette:
     pal = QPalette()
     pal.setColor(QPalette.ColorRole.Window, QColor(t.window))
@@ -191,10 +185,6 @@ def build_stylesheet(t: ThemeTokens) -> str:
     QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QTimeEdit:focus {{
         border: 2px solid {t.focus};
     }}
-    QPlainTextEdit[code="true"] {{
-        background-color: #0e1014;
-        color: #d8dee9;
-    }}
     QGroupBox {{
         border-top: 1px solid {t.bevel_dark};
         border-left: 1px solid {t.bevel_dark};
@@ -235,13 +225,6 @@ def build_stylesheet(t: ThemeTokens) -> str:
     QStatusBar {{
         background-color: {t.window};
         border-top: 1px solid {t.bevel_dark};
-    }}
-    QFrame[sunken="true"] {{
-        background-color: {t.teal};
-        border-top: 2px solid {t.bevel_dark};
-        border-left: 2px solid {t.bevel_dark};
-        border-right: 2px solid {t.bevel_light};
-        border-bottom: 2px solid {t.bevel_light};
     }}
     """
 
