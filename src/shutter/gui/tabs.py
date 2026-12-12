@@ -400,6 +400,7 @@ class TransitionsTab(QWidget):
         self._loading = False
         self._update_mode_widgets()
         self._update_pool_count()
+        self.preview.sync_config(tr)
         self.reload_samples()
 
     def _update_mode_widgets(self) -> None:
@@ -513,7 +514,7 @@ class MonitorsTab(QWidget):
 
         self.chk_override = QCheckBox("Usar ajustes propios en este monitor")
         self.chk_override.toggled.connect(self._on_edited)
-        form.addRow("Override:", self.chk_override)
+        form.addRow("Personalizar:", self.chk_override)
 
         f_row = QHBoxLayout()
         self.edit_folder = QLineEdit()

@@ -33,7 +33,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(
             f'Shutter {__version__} "{__codename__}" — Neo-Win98 Wallpaper Controller'
         )
-        self.resize(860, 620)
+        self.resize(900, 620)
 
         self._autosave_timer = QTimer(self)
         self._autosave_timer.setSingleShot(True)
@@ -91,7 +91,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.tab_general, "1. Control y rotación")
         self.tabs.addTab(self.tab_transitions, "2. Transiciones")
         self.tabs.addTab(self.tab_monitors, "3. Monitores")
-        self.tabs.addTab(self.tab_rules, "4. Playlists y Horarios")
+        self.tabs.addTab(self.tab_rules, "4. Playlists y horarios")
 
         for idx in range(4):
             act = QAction(self)

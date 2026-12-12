@@ -6,8 +6,9 @@ import configparser
 from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtGui import QColor, QFont, QPalette
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtGui import QColor, QFont, QPainter, QPalette, QPen, QPolygon
+from PySide6.QtWidgets import QApplication, QProxyStyle, QStyle, QStyleOption, QWidget
 
 
 @dataclass(frozen=True)
@@ -88,6 +89,76 @@ def detect_plasma_mode() -> str:
     return "light"
 
 
+class _NeoWin98ProxyStyle(QProxyStyle):
+    """Crisp Win98 checkmarks and spin arrows with high contrast in light and dark modes."""
+
+    def __init__(self, tokens: ThemeTokens) -> None:
+        super().__init__("Fusion")
+        self._t = tokens
+
+    def drawPrimitive(  # noqa: N802
+        self,
+        element: QStyle.PrimitiveElement,
+        option: QStyleOption,
+        painter: QPainter,
+        widget: QWidget | None = None,
+    ) -> None:
+        if element in (
+            QStyle.PrimitiveElement.PE_IndicatorCheckBox,
+            QStyle.PrimitiveElement.PE_IndicatorItemViewItemCheck,
+        ):
+            r = option.rect.adjusted(1, 1, -1, -1)
+            side = min(r.width(), r.height())
+            x = r.x() + (r.width() - side) // 2
+            y = r.y() + (r.height() - side) // 2
+            enabled = bool(option.state & QStyle.StateFlag.State_Enabled)
+            checked = bool(option.state & QStyle.StateFlag.State_On)
+            painter.save()
+            painter.fillRect(x, y, side, side, QColor(self._t.view if enabled else self._t.window))
+            top_border = QColor(
+                self._t.bevel_dark if self._t.mode == "light" else self._t.muted_text
+            )
+            bot_border = QColor(self._t.bevel_light)
+            painter.setPen(top_border)
+            painter.drawLine(x, y, x + side - 1, y)
+            painter.drawLine(x, y, x, y + side - 1)
+            painter.setPen(bot_border)
+            painter.drawLine(x + side - 1, y, x + side - 1, y + side - 1)
+            painter.drawLine(x, y + side - 1, x + side - 1, y + side - 1)
+            if checked:
+                pen = QPen(QColor(self._t.text if enabled else self._t.muted_text), 1.8)
+                pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+                pen.setJoinStyle(Qt.PenJoinStyle.MiterJoin)
+                painter.setPen(pen)
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                p1 = QPoint(x + int(side * 0.22), y + int(side * 0.52))
+                p2 = QPoint(x + int(side * 0.44), y + int(side * 0.74))
+                p3 = QPoint(x + int(side * 0.80), y + int(side * 0.28))
+                painter.drawPolyline(QPolygon([p1, p2, p3]))
+            painter.restore()
+            return
+
+        if element in (
+            QStyle.PrimitiveElement.PE_IndicatorSpinUp,
+            QStyle.PrimitiveElement.PE_IndicatorSpinDown,
+        ):
+            enabled = bool(option.state & QStyle.StateFlag.State_Enabled)
+            cx = option.rect.center().x()
+            cy = option.rect.center().y()
+            if element == QStyle.PrimitiveElement.PE_IndicatorSpinUp:
+                poly = QPolygon([QPoint(cx, cy - 2), QPoint(cx - 3, cy + 2), QPoint(cx + 3, cy + 2)])
+            else:
+                poly = QPolygon([QPoint(cx, cy + 2), QPoint(cx - 3, cy - 2), QPoint(cx + 3, cy - 2)])
+            painter.save()
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(self._t.text if enabled else self._t.muted_text))
+            painter.drawPolygon(poly)
+            painter.restore()
+            return
+
+        super().drawPrimitive(element, option, painter, widget)
+
+
 def build_palette(t: ThemeTokens) -> QPalette:
     pal = QPalette()
     pal.setColor(QPalette.ColorRole.Window, QColor(t.window))
@@ -97,12 +168,19 @@ def build_palette(t: ThemeTokens) -> QPalette:
     pal.setColor(QPalette.ColorRole.ToolTipBase, QColor(t.tooltip_bg))
     pal.setColor(QPalette.ColorRole.ToolTipText, QColor(t.tooltip_fg))
     pal.setColor(QPalette.ColorRole.Text, QColor(t.text))
+    pal.setColor(QPalette.ColorRole.PlaceholderText, QColor(t.muted_text))
     pal.setColor(QPalette.ColorRole.Button, QColor(t.button))
     pal.setColor(QPalette.ColorRole.ButtonText, QColor(t.text))
     pal.setColor(QPalette.ColorRole.BrightText, QColor(t.accent_text))
+    pal.setColor(QPalette.ColorRole.Light, QColor(t.bevel_light))
+    pal.setColor(QPalette.ColorRole.Midlight, QColor(t.button))
+    pal.setColor(QPalette.ColorRole.Mid, QColor(t.muted_text))
+    pal.setColor(QPalette.ColorRole.Dark, QColor(t.bevel_dark))
+    pal.setColor(QPalette.ColorRole.Shadow, QColor(t.bevel_deep))
     pal.setColor(QPalette.ColorRole.Highlight, QColor(t.accent))
     pal.setColor(QPalette.ColorRole.HighlightedText, QColor(t.accent_text))
     pal.setColor(QPalette.ColorRole.Link, QColor(t.focus))
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText, QColor(t.muted_text))
     pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, QColor(t.muted_text))
     pal.setColor(
         QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, QColor(t.muted_text)
@@ -171,6 +249,13 @@ def build_stylesheet(t: ThemeTokens) -> str:
         selection-background-color: {t.accent};
         selection-color: {t.accent_text};
     }}
+    QLineEdit:disabled, QSpinBox:disabled, QComboBox:disabled, QTimeEdit:disabled, QListWidget:disabled {{
+        background-color: {t.window};
+        color: {t.muted_text};
+    }}
+    QGroupBox:disabled {{
+        color: {t.muted_text};
+    }}
     QComboBox {{
         padding: 2px 6px;
     }}
@@ -232,7 +317,7 @@ def build_stylesheet(t: ThemeTokens) -> str:
 def apply_neo_win98_theme(app: QApplication, mode: str = "auto") -> ThemeTokens:
     resolved = detect_plasma_mode() if mode == "auto" else mode
     tokens = WIN98_DARK if resolved == "dark" else WIN98_LIGHT
-    app.setStyle("Fusion")
+    app.setStyle(_NeoWin98ProxyStyle(tokens))
     app.setFont(QFont("Iosevka Aile", 10))
     app.setPalette(build_palette(tokens))
     app.setStyleSheet(build_stylesheet(tokens))

@@ -140,6 +140,11 @@ class TransitionPreviewWidget(QWidget):
             return chosen
         return cfg.type
 
+    def sync_config(self, cfg: TransitionConfig) -> None:
+        self._transition = cfg.normalized()
+        self._active_kind = self._transition.type
+        self.update()
+
     def play_transition(self, cfg: TransitionConfig, *, force_kind: str | None = None) -> str:
         self._transition = cfg.normalized()
         self._active_kind = self._resolve_next_kind(self._transition, force_kind=force_kind)
@@ -301,9 +306,17 @@ class TransitionPreviewWidget(QWidget):
         painter.fillRect(hud_rect, QColor(0, 0, 0, 160))
         painter.setPen(QColor("#ffffff"))
         painter.setFont(QFont("Iosevka Aile", 8))
+        text_rect = hud_rect.adjusted(6, 0, -6, 0)
+        fm = painter.fontMetrics()
+        suffix = f"  |  {kind} ({self._transition.duration_ms} ms, {self._transition.mode})"
+        avail_label_w = max(40, text_rect.width() - fm.horizontalAdvance(suffix))
+        elided_label = fm.elidedText(self._label_b, Qt.TextElideMode.ElideMiddle, avail_label_w)
+        hud_text = fm.elidedText(
+            f"{elided_label}{suffix}", Qt.TextElideMode.ElideRight, text_rect.width()
+        )
         painter.drawText(
-            hud_rect.adjusted(6, 0, -6, 0),
+            text_rect,
             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-            f"{self._label_b}  |  {kind} ({self._transition.duration_ms} ms, modo: {self._transition.mode})",
+            hud_text,
         )
         painter.end()
