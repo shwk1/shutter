@@ -1,15 +1,17 @@
-"""Unit, CLI fast-path, and offscreen GUI regression tests for Shutter v0.2.0 Skibidi."""
+"""Unit, CLI fast-path, and offscreen GUI regression tests for Shutter v1.0.1 Sora."""
 
 from __future__ import annotations
 
 import json
 import os
+import stat
 import subprocess
 from datetime import datetime
 from pathlib import Path
 
 import pytest
 
+from shutter import __codename__, __version__
 from shutter.core.ipc import (
     load_config,
     load_config_with_notice,
@@ -78,6 +80,54 @@ def test_corrupt_config_creates_backup_and_notice(tmp_path: Path) -> None:
     assert backups[0].read_text(encoding="utf-8") == "{broken json!!!"
 
 
+def test_invalid_field_types_and_non_object_config_json(tmp_path: Path) -> None:
+    # Valid JSON with hostile/null field types & Infinity must not crash
+    weird = tmp_path / "weird.json"
+    weird.write_text(
+        '{"playlists": null, "schedules": 123, "interval_minutes": Infinity, '
+        '"folder_path": null, "theme_mode": 42, "fill_mode": null, '
+        '"monitors": {"DP-1": {"enabled": true, "interval_minutes": Infinity}}}',
+        encoding="utf-8",
+    )
+    loaded, notice = load_config_with_notice(weird)
+    assert notice is None
+    assert loaded.playlists == []
+    assert loaded.schedules == []
+    assert loaded.interval_minutes == 15
+    assert loaded.theme_mode == "auto"
+    assert loaded.fill_mode == "crop"
+    assert loaded.folder_path != "None"
+    assert loaded.monitors["DP-1"].interval_minutes == 15
+
+    # Playlist with non-list files recovers cleanly; mixed list drops non-str/blank entries
+    pl_weird = tmp_path / "pl_weird.json"
+    pl_weird.write_text(
+        '{"playlists": ['
+        '{"name": null, "files": null, "media_kind": 99},'
+        '{"name": "Imgs", "files": ["a.png", "", "  ", 123, null], "media_kind": "images"}'
+        '], "theme_mode": "dark", "fill_mode": "fit", "folder_path": "   "}',
+        encoding="utf-8",
+    )
+    loaded_pl, notice_pl = load_config_with_notice(pl_weird)
+    assert notice_pl is None
+    assert loaded_pl.theme_mode == "dark"
+    assert loaded_pl.fill_mode == "fit"
+    assert loaded_pl.folder_path.endswith("/Pictures/Wallpapers")
+    assert loaded_pl.playlists[0].name == "Sin nombre"
+    assert loaded_pl.playlists[0].files == []
+    assert loaded_pl.playlists[0].media_kind == "all"
+    assert loaded_pl.playlists[1].files == ["a.png"]
+    assert loaded_pl.playlists[1].media_kind == "images"
+
+    # Non-dict JSON root (e.g. list or null) triggers corrupt recovery + backup
+    list_root = tmp_path / "list_root.json"
+    list_root.write_text("[1, 2, 3]", encoding="utf-8")
+    loaded_root, notice_root = load_config_with_notice(list_root)
+    assert loaded_root.interval_minutes == 15
+    assert notice_root is not None and "corrupt" in notice_root
+    assert len(list(tmp_path.glob("list_root.json.corrupt.*"))) == 1
+
+
 def test_transition_modes_and_pool_normalization() -> None:
     tr = TransitionConfig(
         type="wipe",
@@ -106,8 +156,10 @@ def test_send_command_monotonic_js_safe_us_and_validation(tmp_path: Path) -> Non
 
 def test_shutter_sh_fast_path_and_monitor_validation(tmp_path: Path) -> None:
     env = {**os.environ, "XDG_CONFIG_HOME": str(tmp_path)}
+    env.pop("USER", None)  # Must work under `set -u` even without $USER (e.g. systemd)
+
     res = subprocess.run(
-        [str(SHUTTER_SH), "--command", "next", "--monitor", "DP-1"],
+        [str(SHUTTER_SH), "--monitor", "DP-1", "--command", "next"],
         env=env,
         capture_output=True,
         text=True,
@@ -119,7 +171,24 @@ def test_shutter_sh_fast_path_and_monitor_validation(tmp_path: Path) -> None:
     assert data["action"] == "next"
     assert data["monitor"] == "DP-1"
     assert data["id"] < (2**53 - 1)
+    assert stat.S_IMODE(cmd_path.stat().st_mode) == 0o600
     assert len(list((tmp_path / "shutter").glob("seq-*.tick"))) == 1
+
+    # Global pause/resume persists config.json; per-monitor pause must NOT clobber global paused
+    subprocess.run([str(SHUTTER_SH), "--command=pause"], env=env, check=True)
+    assert load_config(tmp_path / "shutter" / "config.json").paused is True
+
+    subprocess.run([str(SHUTTER_SH), "--command", "resume"], env=env, check=True)
+    assert load_config(tmp_path / "shutter" / "config.json").paused is False
+
+    subprocess.run(
+        [str(SHUTTER_SH), "--command", "pause", "--monitor=HDMI-A-1"],
+        env=env,
+        check=True,
+    )
+    assert load_config(tmp_path / "shutter" / "config.json").paused is False
+    cmd_mon = json.loads(cmd_path.read_text(encoding="utf-8"))
+    assert cmd_mon["action"] == "pause" and cmd_mon["monitor"] == "HDMI-A-1"
 
     bad = subprocess.run(
         [str(SHUTTER_SH), "--command", "next", "--monitor", 'DP-1","evil":1'],
@@ -201,16 +270,38 @@ def test_gui_rules_rename_delete_and_close_event_flushes(
         ],
     )
     win = MainWindow(cfg, startup_notice="respaldo de prueba")
+    assert __version__ == "1.0.1" and __codename__ == "Sora"
+    assert "Sora" in win.windowTitle()
     assert "respaldo de prueba" in win.statusBar().currentMessage()
 
-    # Rename playlist -> must propagate to schedules, active_playlist, and combo_sc_playlist
+    # Clearing edit_pl_name mid-edit must NOT synthesize a bogus name or break schedule links
+    win.tab_rules.edit_pl_name.setText("")
+    assert cfg.playlists[0].name == "OldPl"
+    assert cfg.active_playlist == "OldPl"
+    assert cfg.schedules[0].playlist_name == "OldPl"
+
+    # Committing an empty name restores the previous name cleanly
+    win.tab_rules.edit_pl_name.editingFinished.emit()
+    assert cfg.playlists[0].name == "OldPl"
+    assert win.tab_rules.edit_pl_name.text() == "OldPl"
+
+    # Rename playlist -> must propagate on editingFinished to schedules, active_playlist, combo
     win.tab_rules.edit_pl_name.setText("NewPl")
+    win.tab_rules.edit_pl_name.editingFinished.emit()
     assert cfg.playlists[0].name == "NewPl"
     assert cfg.active_playlist == "NewPl"
     assert cfg.schedules[0].playlist_name == "NewPl"
     assert win.tab_rules.combo_sc_playlist.findData("NewPl") >= 0
 
-    # Delete last playlist -> fields cleared & disabled, references cleared
+    # Adding a second playlist and trying to duplicate "NewPl" deduplicates automatically
+    win.tab_rules._add_playlist()
+    win.tab_rules.edit_pl_name.setText("NewPl")
+    win.tab_rules.edit_pl_name.editingFinished.emit()
+    assert cfg.playlists[1].name == "NewPl (2)"
+    assert cfg.schedules[0].playlist_name == "NewPl"
+
+    # Delete second playlist, then delete first -> fields cleared & disabled, references cleared
+    win.tab_rules._delete_playlist()
     win.tab_rules._delete_playlist()
     assert len(cfg.playlists) == 0
     assert cfg.active_playlist == ""
@@ -218,9 +309,19 @@ def test_gui_rules_rename_delete_and_close_event_flushes(
     assert win.tab_rules.edit_pl_name.text() == ""
     assert not win.tab_rules.edit_pl_name.isEnabled()
 
-    # Unsaved dirty change must flush synchronously on close()
-    win._dirty = True
+    # MonitorsTab: spin_trans_ms disabled while inheriting global transition, enabled when overridden
+    win.tab_monitors.chk_override.setChecked(True)
+    win.tab_monitors.combo_trans.setCurrentIndex(0)  # "(Heredar transición global)"
+    assert not win.tab_monitors.spin_trans_ms.isEnabled()
+    crossfade_idx = win.tab_monitors.combo_trans.findData("crossfade")
+    win.tab_monitors.combo_trans.setCurrentIndex(crossfade_idx)
+    assert win.tab_monitors.spin_trans_ms.isEnabled()
+
+    # Pending playlist rename without editingFinished must still flush on close()
+    win.tab_rules._add_playlist()
+    win._dirty = False
+    win.tab_rules.edit_pl_name.setText("FlushedOnClose")
     win.close()
     saved = load_config(tmp_path / "shutter" / "config.json")
     assert saved.active_playlist == ""
-    assert len(saved.playlists) == 0
+    assert [p.name for p in saved.playlists] == ["FlushedOnClose"]

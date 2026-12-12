@@ -143,11 +143,13 @@ class MainWindow(QMainWindow):
 
     def _apply_live(self) -> None:
         self._autosave_timer.stop()
+        self.tab_rules.flush_pending_edits()
         path = save_config(self._config)
         self._dirty = False
         self._set_status(f"Guardado y aplicado en vivo → {path}")
 
     def _send_cmd(self, action: str, monitor: str = "all") -> None:
+        self.tab_rules.flush_pending_edits()
         if self._dirty:
             self._autosave_timer.stop()
             save_config(self._config)
@@ -163,6 +165,7 @@ class MainWindow(QMainWindow):
         self._on_config_changed()
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        self.tab_rules.flush_pending_edits()
         if self._dirty:
             self._apply_live()
         super().closeEvent(event)

@@ -43,11 +43,12 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
     if args.command:
-        if args.command in {"pause", "resume"}:
+        monitor = args.monitor or "all"
+        if args.command in {"pause", "resume"} and monitor == "all":
             cfg = load_config()
             cfg.paused = args.command == "pause"
             save_config(cfg)
-        payload = send_command(args.command, monitor=args.monitor)
+        payload = send_command(args.command, monitor=monitor)
         print(f"Sent command '{payload['action']}' (monitor={payload['monitor']})")
         return 0
 

@@ -517,10 +517,10 @@ class MonitorsTab(QWidget):
         self.edit_folder = QLineEdit()
         self.edit_folder.setPlaceholderText("(Heredar carpeta global)")
         self.edit_folder.textChanged.connect(self._on_edited)
-        btn_f = QPushButton("...")
-        btn_f.clicked.connect(self._pick_folder)
+        self.btn_folder = QPushButton("...")
+        self.btn_folder.clicked.connect(self._pick_folder)
         f_row.addWidget(self.edit_folder, 1)
-        f_row.addWidget(btn_f)
+        f_row.addWidget(self.btn_folder)
         form.addRow("Carpeta:", f_row)
 
         self.spin_interval = QSpinBox()
@@ -624,12 +624,14 @@ class MonitorsTab(QWidget):
     def _set_fields_enabled(self, enabled: bool) -> None:
         for w in (
             self.edit_folder,
+            self.btn_folder,
             self.spin_interval,
             self.combo_playlist,
             self.combo_trans,
-            self.spin_trans_ms,
         ):
             w.setEnabled(enabled)
+        has_custom_trans = bool(self.combo_trans.currentData())
+        self.spin_trans_ms.setEnabled(enabled and has_custom_trans)
 
     def _pick_folder(self) -> None:
         chosen = QFileDialog.getExistingDirectory(
@@ -681,6 +683,7 @@ class RulesTab(QWidget):
         super().__init__(parent)
         self._config = config
         self._loading = False
+        self._current_pl_row: int = -1
         self._match_timer = QTimer(self)
         self._match_timer.setSingleShot(True)
         self._match_timer.setInterval(250)
@@ -700,7 +703,7 @@ class RulesTab(QWidget):
 
         pl_form = QFormLayout()
         self.edit_pl_name = QLineEdit()
-        self.edit_pl_name.textChanged.connect(self._save_current_playlist)
+        self.edit_pl_name.editingFinished.connect(self._save_current_playlist)
         self.combo_pl_kind = QComboBox()
         for k, label in MEDIA_KIND_FILTERS:
             self.combo_pl_kind.addItem(label, k)
@@ -826,8 +829,23 @@ class RulesTab(QWidget):
             if sc.playlist_name == old_name:
                 sc.playlist_name = new_name
 
+    def _unique_playlist_name(self, candidate: str, *, exclude_row: int = -1) -> str:
+        base = candidate.strip() or "Playlist"
+        existing = {
+            pl.name.lower()
+            for i, pl in enumerate(self._config.playlists)
+            if i != exclude_row
+        }
+        if base.lower() not in existing:
+            return base
+        suffix = 2
+        while f"{base} ({suffix})".lower() in existing:
+            suffix += 1
+        return f"{base} ({suffix})"
+
     def _rebuild_playlist_list(self) -> None:
         self._loading = True
+        self._current_pl_row = -1
         self.list_playlists.clear()
         for pl in self._config.playlists:
             self.list_playlists.addItem(pl.name)
@@ -861,8 +879,10 @@ class RulesTab(QWidget):
         self.lbl_pl_matches.setText(f"{len(matches)} coincidencias en carpeta actual")
 
     def _add_playlist(self) -> None:
+        self.flush_pending_edits()
         idx = len(self._config.playlists) + 1
-        self._config.playlists.append(Playlist(name=f"Playlist {idx}"))
+        name = self._unique_playlist_name(f"Playlist {idx}")
+        self._config.playlists.append(Playlist(name=name))
         self._rebuild_playlist_list()
         self.list_playlists.setCurrentRow(len(self._config.playlists) - 1)
         self.playlists_updated.emit()
@@ -871,6 +891,7 @@ class RulesTab(QWidget):
     def _delete_playlist(self) -> None:
         row = self.list_playlists.currentRow()
         if 0 <= row < len(self._config.playlists):
+            self._current_pl_row = -1
             removed = self._config.playlists.pop(row)
             self._propagate_playlist_rename(removed.name, "")
             self._rebuild_playlist_list()
@@ -878,9 +899,17 @@ class RulesTab(QWidget):
             self.changed.emit()
 
     def _on_playlist_selected(self, row: int) -> None:
+        if (
+            not self._loading
+            and 0 <= self._current_pl_row < len(self._config.playlists)
+            and self._current_pl_row != row
+        ):
+            self._commit_playlist_row(self._current_pl_row)
         if not (0 <= row < len(self._config.playlists)):
+            self._current_pl_row = -1
             self._set_playlist_form_enabled(False)
             return
+        self._current_pl_row = row
         self._set_playlist_form_enabled(True)
         pl = self._config.playlists[row]
         self._loading = True
@@ -890,18 +919,43 @@ class RulesTab(QWidget):
         self._loading = False
         self._update_playlist_matches()
 
-    def _save_current_playlist(self) -> None:
+    def flush_pending_edits(self) -> None:
         if self._loading:
             return
         row = self.list_playlists.currentRow()
+        if 0 <= row < len(self._config.playlists):
+            self._commit_playlist_row(row)
+
+    def _commit_playlist_row(self, row: int) -> None:
         if not (0 <= row < len(self._config.playlists)):
             return
         pl = self._config.playlists[row]
         old_name = pl.name
-        new_name = self.edit_pl_name.text().strip() or f"Playlist {row + 1}"
+        raw_name = self.edit_pl_name.text().strip()
+        if not raw_name:
+            new_name = old_name
+            self._loading = True
+            self.edit_pl_name.setText(old_name)
+            self._loading = False
+        else:
+            new_name = self._unique_playlist_name(raw_name, exclude_row=row)
+            if new_name != raw_name:
+                self._loading = True
+                self.edit_pl_name.setText(new_name)
+                self._loading = False
+
+        new_kind = str(self.combo_pl_kind.currentData() or "all")
+        new_pattern = self.edit_pl_pattern.text().strip()
+        if (
+            new_name == old_name
+            and new_kind == pl.media_kind
+            and new_pattern == pl.include_pattern
+        ):
+            return
+
         pl.name = new_name
-        pl.media_kind = str(self.combo_pl_kind.currentData() or "all")
-        pl.include_pattern = self.edit_pl_pattern.text().strip()
+        pl.media_kind = new_kind
+        pl.include_pattern = new_pattern
         if new_name != old_name:
             self._propagate_playlist_rename(old_name, new_name)
             self._refresh_schedule_playlist_combo()
@@ -911,6 +965,11 @@ class RulesTab(QWidget):
         self._match_timer.start()
         self.playlists_updated.emit()
         self.changed.emit()
+
+    def _save_current_playlist(self) -> None:
+        if self._loading:
+            return
+        self._commit_playlist_row(self.list_playlists.currentRow())
 
     def _add_schedule(self) -> None:
         idx = len(self._config.schedules) + 1

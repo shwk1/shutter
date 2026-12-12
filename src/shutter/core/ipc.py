@@ -75,8 +75,10 @@ def load_config_with_notice(path: Path | None = None) -> tuple[ShutterConfig, st
         return ShutterConfig(), None
     try:
         raw = json.loads(target.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise TypeError("config.json root must be a JSON object")
         return ShutterConfig.from_dict(raw), None
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, TypeError, ValueError, OverflowError):
         backup = target.with_name(f"{target.name}.corrupt.{int(time.time())}")
         try:
             shutil.copy2(target, backup)

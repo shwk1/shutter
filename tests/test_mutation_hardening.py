@@ -54,6 +54,11 @@ def test_clamp_int_exact_boundaries_and_invalid() -> None:
     assert _clamp_int(1441, 1, 1440, 15) == 1440
     assert _clamp_int("not-a-number", 1, 1440, 15) == 15
     assert _clamp_int(None, 0, 5000, 650) == 650
+    assert _clamp_int(float("inf"), 1, 1440, 15) == 15
+    assert _clamp_int(float("-inf"), 1, 1440, 15) == 15
+    assert _clamp_int(float("nan"), 1, 1440, 15) == 15
+    assert _clamp_int(True, 1, 1440, 15) == 15
+    assert _clamp_int(False, 0, 5000, 650) == 650
 
 
 def test_transition_config_boundaries_and_non_dict() -> None:
@@ -290,6 +295,15 @@ def test_schedule_exact_minute_boundaries_and_edge_cases() -> None:
     assert resolve_active_schedule(day_rules, now=datetime(2026, 12, 12, 8, 9)) is not None
     assert resolve_active_schedule(day_rules, now=datetime(2026, 12, 12, 8, 10)) is None
 
+    # Exact HH:59 -> (HH+1):00 rollover (kills 60->59 arithmetic mutant!)
+    hour_rules = [
+        ScheduleRule(name="EightToNine", enabled=True, start_time="08:00", end_time="09:00"),
+    ]
+    assert resolve_active_schedule(hour_rules, now=datetime(2026, 12, 12, 7, 59)) is None
+    assert resolve_active_schedule(hour_rules, now=datetime(2026, 12, 12, 8, 0)) is not None
+    assert resolve_active_schedule(hour_rules, now=datetime(2026, 12, 12, 8, 59)) is not None
+    assert resolve_active_schedule(hour_rules, now=datetime(2026, 12, 12, 9, 0)) is None
+
     # Overnight exact boundaries: 22:30 -> 06:15 (kills >= -> > and < -> <=)
     night_rules = [
         ScheduleRule(name="Night", enabled=True, start_time="22:30", end_time="06:15"),
@@ -315,13 +329,15 @@ def test_main_cli_commands_and_gui_delegation(
     assert parsed.command == "pause"
     assert parsed.monitor == "DP-1"
 
-    # --command pause persists paused=True and writes command.json
+    # --command pause --monitor DP-1 must NOT clobber global paused flag in config.json
     assert main(["--command", "pause", "--monitor", "DP-1"]) == 0
-    assert ipc.load_config().paused is True
+    assert ipc.load_config().paused is False
     cmd = json.loads(ipc.command_file_path().read_text(encoding="utf-8"))
     assert cmd["action"] == "pause" and cmd["monitor"] == "DP-1"
 
-    # --command resume persists paused=False
+    # Global --command pause persists paused=True; --command resume persists paused=False
+    assert main(["--command", "pause"]) == 0
+    assert ipc.load_config().paused is True
     assert main(["--command", "resume"]) == 0
     assert ipc.load_config().paused is False
 

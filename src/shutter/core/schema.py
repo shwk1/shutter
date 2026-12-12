@@ -86,10 +86,16 @@ def normalize_transition_key(key: str) -> str:
     return mapped if mapped in VALID_TRANSITIONS else "crossfade"
 
 
+def _str_or(value: Any, fallback: str = "") -> str:
+    return value if isinstance(value, str) else fallback
+
+
 def _clamp_int(value: Any, low: int, high: int, fallback: int) -> int:
+    if isinstance(value, bool):
+        return fallback
     try:
         v = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return fallback
     return max(low, min(high, v))
 
@@ -110,7 +116,8 @@ class TransitionConfig:
         d = _clamp_int(self.duration_ms, 0, 5000, 650)
         m = self.mode if self.mode in VALID_TRANSITION_MODES else "single"
         clean_pool: list[str] = []
-        for item in self.pool:
+        raw_pool = self.pool if isinstance(self.pool, list) else ()
+        for item in raw_pool:
             nk = normalize_transition_key(str(item))
             if nk != "none" and nk not in clean_pool:
                 clean_pool.append(nk)
@@ -137,10 +144,10 @@ class TransitionConfig:
             else ["crossfade", "wipe_right", "slide_left", "zoom_fade"]
         )
         return cls(
-            type=str(data.get("type", "crossfade")),
+            type=_str_or(data.get("type"), "crossfade"),
             duration_ms=_clamp_int(data.get("duration_ms", 650), 0, 5000, 650),
-            easing=str(data.get("easing", "in_out_cubic")),
-            mode=str(data.get("mode", "single")),
+            easing=_str_or(data.get("easing"), "in_out_cubic"),
+            mode=_str_or(data.get("mode"), "single"),
             pool=pool,
         ).normalized()
 
@@ -165,12 +172,19 @@ class Playlist:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Playlist:
+        raw_files = data.get("files", [])
+        files = (
+            [str(f).strip() for f in raw_files if isinstance(f, str) and f.strip()]
+            if isinstance(raw_files, list)
+            else []
+        )
+        kind = _str_or(data.get("media_kind"), "all")
         return cls(
-            name=str(data.get("name", "Sin nombre")).strip() or "Sin nombre",
-            folder_path=str(data.get("folder_path", "")).strip(),
-            media_kind=str(data.get("media_kind", "all")),
-            include_pattern=str(data.get("include_pattern", "")).strip(),
-            files=[str(f).strip() for f in data.get("files", []) if str(f).strip()],
+            name=_str_or(data.get("name"), "Sin nombre").strip() or "Sin nombre",
+            folder_path=_str_or(data.get("folder_path"), "").strip(),
+            media_kind=kind if kind in VALID_MEDIA_KINDS else "all",
+            include_pattern=_str_or(data.get("include_pattern"), "").strip(),
+            files=files,
         )
 
 
@@ -196,12 +210,12 @@ class ScheduleRule:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ScheduleRule:
         return cls(
-            name=str(data.get("name", "Regla")).strip() or "Regla",
+            name=_str_or(data.get("name"), "Regla").strip() or "Regla",
             enabled=bool(data.get("enabled", True)),
-            start_time=_sanitize_hhmm(str(data.get("start_time", "07:00")), "07:00"),
-            end_time=_sanitize_hhmm(str(data.get("end_time", "19:00")), "19:00"),
-            playlist_name=str(data.get("playlist_name", "")).strip(),
-            folder_path=str(data.get("folder_path", "")).strip(),
+            start_time=_sanitize_hhmm(_str_or(data.get("start_time"), "07:00"), "07:00"),
+            end_time=_sanitize_hhmm(_str_or(data.get("end_time"), "19:00"), "19:00"),
+            playlist_name=_str_or(data.get("playlist_name"), "").strip(),
+            folder_path=_str_or(data.get("folder_path"), "").strip(),
         )
 
 
@@ -249,12 +263,12 @@ class MonitorOverride:
         rand = data.get("random_order")
         trans = data.get("transition")
         return cls(
-            monitor_key=str(data.get("monitor_key", key)).strip() or key,
+            monitor_key=_str_or(data.get("monitor_key"), key).strip() or key,
             enabled=bool(data.get("enabled", False)),
-            folder_path=str(data.get("folder_path", "")).strip(),
+            folder_path=_str_or(data.get("folder_path"), "").strip(),
             interval_minutes=_clamp_int(interval, 1, 1440, 15) if interval is not None else None,
             random_order=bool(rand) if rand is not None else None,
-            playlist_name=str(data.get("playlist_name", "")).strip(),
+            playlist_name=_str_or(data.get("playlist_name"), "").strip(),
             transition=TransitionConfig.from_dict(trans) if isinstance(trans, dict) else None,
         )
 
@@ -309,22 +323,33 @@ class ShutterConfig:
                 if isinstance(val, dict):
                     monitors[str(key)] = MonitorOverride.from_dict(str(key), val)
         raw_playlists = data.get("playlists", [])
-        playlists = [Playlist.from_dict(p) for p in raw_playlists if isinstance(p, dict)]
+        playlists = (
+            [Playlist.from_dict(p) for p in raw_playlists if isinstance(p, dict)]
+            if isinstance(raw_playlists, list)
+            else []
+        )
         raw_schedules = data.get("schedules", [])
-        schedules = [ScheduleRule.from_dict(s) for s in raw_schedules if isinstance(s, dict)]
+        schedules = (
+            [ScheduleRule.from_dict(s) for s in raw_schedules if isinstance(s, dict)]
+            if isinstance(raw_schedules, list)
+            else []
+        )
+        theme = _str_or(data.get("theme_mode"), "auto")
+        fill = _str_or(data.get("fill_mode"), "crop")
 
         return cls(
             version=SCHEMA_VERSION,
-            theme_mode=str(data.get("theme_mode", "auto")),
-            folder_path=str(data.get("folder_path", default_wallpaper_dir())),
-            fallback_image=str(data.get("fallback_image", default_fallback_image())),
+            theme_mode=theme if theme in {"auto", "light", "dark"} else "auto",
+            folder_path=_str_or(data.get("folder_path"), default_wallpaper_dir()).strip()
+            or default_wallpaper_dir(),
+            fallback_image=_str_or(data.get("fallback_image"), default_fallback_image()),
             interval_minutes=_clamp_int(data.get("interval_minutes", 15), 1, 1440, 15),
             random_order=bool(data.get("random_order", True)),
             pause_on_maximized=bool(data.get("pause_on_maximized", True)),
             mute_video=bool(data.get("mute_video", True)),
             paused=bool(data.get("paused", False)),
-            fill_mode=str(data.get("fill_mode", "crop")),
-            active_playlist=str(data.get("active_playlist", "")),
+            fill_mode=fill if fill in VALID_FILL_MODES else "crop",
+            active_playlist=_str_or(data.get("active_playlist"), "").strip(),
             transition=TransitionConfig.from_dict(data.get("transition")),
             monitors=monitors,
             playlists=playlists,
