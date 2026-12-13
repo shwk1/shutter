@@ -31,3 +31,9 @@ El lanzador `shutter.sh` ejecuta `--command` en menos de 10 ms para atajos globa
 ## Activación del plugin en Plasma 6
 
 El código del plugin vive en `~/nixos-config/modules/plasma-wallpaper-win98/`. Aplica tu configuración con `sudo nixos-rebuild switch` y reinicia `plasma-plasmashell` para activar las capas A/B y la lectura en vivo.
+
+---
+
+## Licencia
+
+[MIT](LICENSE) © 2026 shwk1
