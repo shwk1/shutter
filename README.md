@@ -1,6 +1,6 @@
 # Shutter `v1.1.0 "Hikari"`
 
-Controlador de escritorio en Python (PySide6) para gestionar el slideshow de fondos de pantalla de **KDE Plasma 6** cuando se utiliza el plugin `org.nixos.neowin98.wallpaper`. Permite configurar carpetas, intervalos, transiciones y reglas por monitor u horario, además de controlar la reproducción en vivo sin dejar procesos residentes en segundo plano.
+Controlador de escritorio en Python (PySide6) para gestionar el slideshow de fondos de pantalla de KDE Plasma 6 cuando se utiliza el plugin `org.nixos.neowin98.wallpaper`. Permite configurar carpetas, intervalos, transiciones y reglas por monitor u horario, y controlar la reproducción en vivo.
 
 ![Shutter, tema claro](docs/img/shutter-light.png)
 
@@ -18,9 +18,9 @@ Al iniciar, verifica si algún monitor volvió al fondo estándar de Plasma (`or
 
 ## Requisitos y alcance
 
-- **Plugin requerido:** funciona exclusivamente junto a `org.nixos.neowin98.wallpaper`. Ese plugin reside en [`nixos-config`](https://github.com/shwk1/nixos-config) (`modules/plasma-wallpaper-win98/`) y aún no está publicado en su rama principal.
-- **Entorno:** probado en **NixOS** con **KDE Plasma 6** en Wayland.
-- **Dependencias:** Python 3.12 y [`uv`](https://github.com/astral-sh/uv). En NixOS, el `flake.nix` del repositorio provee las librerías del sistema.
+- Solo funciona junto a `org.nixos.neowin98.wallpaper`. Ese plugin reside en [`nixos-config`](https://github.com/shwk1/nixos-config) (`modules/plasma-wallpaper-win98/`) y aún no está publicado en su rama principal.
+- Probado en NixOS con KDE Plasma 6 en Wayland.
+- Python 3.12 y [`uv`](https://github.com/astral-sh/uv). En NixOS, el `flake.nix` del repositorio provee las librerías del sistema.
 
 ## Uso
 
@@ -28,12 +28,17 @@ Al iniciar, verifica si algún monitor volvió al fondo estándar de Plasma (`or
 ./shutter.sh
 ```
 
-Para atajos globales de Plasma 6, el lanzador incluye una ruta rápida en Bash (`<10 ms`, sin iniciar Python) para enviar órdenes en vivo:
+Para atajos globales de Plasma 6, `--command` envía órdenes en vivo sin abrir la interfaz ni pasar por `nix develop`. `next` y `reload` se resuelven solo en Bash; `pause` y `resume` sobre todos los monitores además guardan el estado en `config.json` con `python3`.
 
 ```bash
 ./shutter.sh --command next               # siguiente fondo en todos los monitores
 ./shutter.sh --command next --monitor DP-1
 ./shutter.sh --command pause              # también: resume, reload
+```
+
+Otras opciones:
+
+```bash
 ./shutter.sh --theme light                # light, dark o auto
 ./shutter.sh --version
 ```
@@ -49,7 +54,7 @@ Ambas escrituras son atómicas. Si `config.json` aparece corrupto, Shutter guard
 
 ## Ecosistema relacionado
 
-Forma parte de la suite Neo-Win98 para Plasma 6 junto a [`kabe98`](https://github.com/shwk1/kabe98) (descarga y escalado GPU de fondos hacia `~/Pictures/Wallpapers`) y [`nixos-config`](https://github.com/shwk1/nixos-config).
+Lo uso junto a [`kabe98`](https://github.com/shwk1/kabe98) (descarga y escalado GPU de fondos hacia `~/Pictures/Wallpapers`) y [`nixos-config`](https://github.com/shwk1/nixos-config).
 
 ---
 
