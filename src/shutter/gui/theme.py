@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import configparser
+import os
+import re
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPalette, QPen, QPolygon
 from PySide6.QtWidgets import QApplication, QProxyStyle, QStyle, QStyleOption, QWidget
+
+from shutter.core.ipc import tsui_socket_path
 
 
 @dataclass(frozen=True)
@@ -65,6 +70,65 @@ WIN98_DARK = ThemeTokens(
     tooltip_fg="#ffffe1",
     teal="#008080",
 )
+
+
+TSUI_DEFAULTS = {
+    "bg": "#0F1115",
+    "surface": "#161920",
+    "surface_active": "#1E232D",
+    "accent": "#7AA2F7",
+    "text": "#E6E9EF",
+    "text_dim": "#8B92A5",
+    "highlight": "#3A4152",
+    "shadow": "#080A0D",
+}
+_HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def tsui_config_path() -> Path:
+    base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    return base / "tsui" / "config.toml"
+
+
+def tsui_active() -> bool:
+    """Tsui session: socket present, or its config exists while KDE is not the running desktop."""
+    if tsui_socket_path() is not None:
+        return True
+    kde = "KDE" in os.environ.get("XDG_CURRENT_DESKTOP", "").upper()
+    return tsui_config_path().is_file() and not kde
+
+
+def load_tsui_tokens(path: Path | None = None) -> ThemeTokens:
+    """Map Tsui palette keys (top level or [colors]) onto ThemeTokens; bad/missing keys use defaults."""
+    pal = dict(TSUI_DEFAULTS)
+    try:
+        raw = tomllib.loads((path or tsui_config_path()).read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        raw = {}
+    for src in (raw, raw.get("palette"), raw.get("colors")):
+        if not isinstance(src, dict):
+            continue
+        for key in pal:
+            val = src.get(key)
+            if isinstance(val, str) and _HEX_RE.match(val):
+                pal[key] = val
+    return ThemeTokens(
+        mode="dark",
+        window=pal["bg"],
+        view=pal["surface"],
+        button=pal["surface_active"],
+        text=pal["text"],
+        muted_text=pal["text_dim"],
+        accent=pal["accent"],
+        focus=pal["accent"],
+        accent_text=pal["bg"],
+        bevel_light=pal["highlight"],
+        bevel_dark=pal["shadow"],
+        bevel_deep=pal["shadow"],
+        tooltip_bg=pal["surface_active"],
+        tooltip_fg=pal["text"],
+        teal=pal["accent"],
+    )
 
 
 def detect_plasma_mode() -> str:
@@ -315,8 +379,11 @@ def build_stylesheet(t: ThemeTokens) -> str:
 
 
 def apply_neo_win98_theme(app: QApplication, mode: str = "auto") -> ThemeTokens:
-    resolved = detect_plasma_mode() if mode == "auto" else mode
-    tokens = WIN98_DARK if resolved == "dark" else WIN98_LIGHT
+    if mode == "auto" and tsui_active():
+        tokens = load_tsui_tokens()
+    else:
+        resolved = detect_plasma_mode() if mode == "auto" else mode
+        tokens = WIN98_DARK if resolved == "dark" else WIN98_LIGHT
     app.setStyle(_NeoWin98ProxyStyle(tokens))
     app.setFont(QFont("Iosevka Aile", 10))
     app.setPalette(build_palette(tokens))

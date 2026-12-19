@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
 import time
 from pathlib import Path
 from typing import Any
 
+from shutter.core.media import list_media_files
 from shutter.core.schema import ShutterConfig
 
 VALID_ACTIONS = {"next", "pause", "resume", "reload"}
@@ -107,6 +110,47 @@ def save_config(cfg: ShutterConfig, path: Path | None = None) -> Path:
     return target
 
 
+def tsui_socket_path() -> Path | None:
+    """Return the Tsui IPC socket path if it exists, else None (=> Plasma code path)."""
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    sock = Path(runtime) / "tsui.sock"
+    return sock if sock.exists() else None
+
+
+def tsui_set_wallpaper(
+    output: str, path: Path | str, sock_path: Path | None = None
+) -> tuple[bool, str]:
+    """Send `wallpaper <output> <abs path>` to Tsui; reply is one line `OK` or `ERR ...`."""
+    target = sock_path or tsui_socket_path()
+    if target is None:
+        return False, "tsui.sock not found"
+    out = (output or "all").strip()
+    abs_path = str(Path(path).expanduser().resolve())
+    if any(c.isspace() for c in out) or "\n" in abs_path or "\r" in abs_path:
+        return False, "invalid output name or path"
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(2)
+            s.connect(str(target))
+            s.sendall(f"wallpaper {out} {abs_path}\n".encode())
+            reply = s.makefile("rb").readline(4096).decode("utf-8", "replace").strip()
+    except OSError as exc:  # includes socket.timeout
+        return False, str(exc)
+    return (True, reply) if reply == "OK" else (False, reply or "empty reply from tsui")
+
+
+def _tsui_next(monitor: str, cfg: ShutterConfig) -> None:
+    """Tsui has no slideshow plugin: pick a random image from the monitor/global folder and push it."""
+    override = cfg.monitors.get(monitor) if monitor != "all" else None
+    folder = (override.folder_path if override and override.enabled else "") or cfg.folder_path
+    files = list_media_files(folder, media_kind="images")
+    if not files:
+        raise RuntimeError(f"no images in {folder}")
+    ok, msg = tsui_set_wallpaper(monitor, random.choice(files))
+    if not ok:
+        raise RuntimeError(f"tsui: {msg}")
+
+
 def send_command(
     action: str,
     *,
@@ -116,6 +160,9 @@ def send_command(
     """Write an atomic command JSON picked up live by the Plasma wallpaper plugin."""
     if action not in VALID_ACTIONS:
         raise ValueError(f"Unsupported command action: {action}")
+    if action == "next" and path is None and tsui_socket_path() is not None:
+        _tsui_next(monitor or "all", load_config())
+        return {"id": _next_command_id_us(), "action": action, "monitor": monitor or "all"}
     payload: dict[str, Any] = {
         "id": _next_command_id_us(),
         "action": action,
