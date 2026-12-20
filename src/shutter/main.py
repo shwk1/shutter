@@ -36,11 +36,18 @@ def build_parser() -> argparse.ArgumentParser:
         default="all",
         help="Target monitor key for --command (default: all)",
     )
+    sub = parser.add_subparsers(dest="subcmd")
+    sub.add_parser("cycle", help="Headless slideshow daemon for Tsui sessions")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+
+    if args.subcmd == "cycle":
+        from shutter.core.cycle import run_cycle
+
+        return run_cycle()
 
     if args.command:
         monitor = args.monitor or "all"

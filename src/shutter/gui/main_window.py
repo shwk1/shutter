@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from PySide6.QtCore import QTimer
 from PySide6.QtGui import QAction, QCloseEvent, QKeySequence
 from PySide6.QtWidgets import (
@@ -20,7 +22,7 @@ from shutter.core.ipc import (
     activate_plasma_wallpaper_plugin,
     config_file_path,
     find_inactive_plasma_desktops,
-    save_config,
+    save_config_keep_external_paused,
     send_command,
 )
 from shutter.core.schema import ShutterConfig
@@ -35,6 +37,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self._config = config
         self._dirty = False
+        self._seen_paused = config.paused
 
         self.setWindowTitle(
             f'Shutter {__version__} "{__codename__}" — Neo-Win98 Wallpaper Controller'
@@ -134,6 +137,12 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
         self.setStatusBar(QStatusBar())
 
+    def _save(self) -> Path:
+        path = save_config_keep_external_paused(self._config, self._seen_paused)
+        self._seen_paused = self._config.paused
+        self.tab_general._update_pause_ui()
+        return path
+
     def _set_status(self, msg: str) -> None:
         self.statusBar().showMessage(msg)
 
@@ -152,7 +161,7 @@ class MainWindow(QMainWindow):
     def _apply_live(self) -> None:
         self._autosave_timer.stop()
         self.tab_rules.flush_pending_edits()
-        path = save_config(self._config)
+        path = self._save()
         self._dirty = False
         self._set_status(f"Guardado y aplicado en vivo → {path}")
 
@@ -173,7 +182,7 @@ class MainWindow(QMainWindow):
         if self._dirty:
             self._autosave_timer.stop()
             self.tab_rules.flush_pending_edits()
-            save_config(self._config)
+            self._save()
             self._dirty = False
         send_command("reload", monitor="all")
         self._set_status("Plugin activado en Plasma y recargado")
@@ -182,7 +191,7 @@ class MainWindow(QMainWindow):
         self.tab_rules.flush_pending_edits()
         if self._dirty:
             self._autosave_timer.stop()
-            save_config(self._config)
+            self._save()
             self._dirty = False
         send_command(action, monitor=monitor)
         if action == "reload":

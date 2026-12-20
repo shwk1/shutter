@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from shutter.core.media import list_media_files
+from shutter.core.media import filter_for_playlist, list_media_files
 from shutter.core.schema import ShutterConfig
 
 VALID_ACTIONS = {"next", "pause", "resume", "reload"}
@@ -110,6 +110,13 @@ def save_config(cfg: ShutterConfig, path: Path | None = None) -> Path:
     return target
 
 
+def save_config_keep_external_paused(cfg: ShutterConfig, seen_paused: bool) -> Path:
+    """Save cfg, but adopt `paused` from disk if an external tool (Kabe98) changed it and the GUI did not."""
+    if cfg.paused == seen_paused:
+        cfg.paused = load_config().paused
+    return save_config(cfg)
+
+
 def tsui_socket_path() -> Path | None:
     """Return the Tsui IPC socket path if it exists, else None (=> Plasma code path)."""
     runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
@@ -139,13 +146,39 @@ def tsui_set_wallpaper(
     return (True, reply) if reply == "OK" else (False, reply or "empty reply from tsui")
 
 
-def _tsui_next(monitor: str, cfg: ShutterConfig) -> None:
-    """Tsui has no slideshow plugin: pick a random image from the monitor/global folder and push it."""
+TSUI_EXTS = {".jpg", ".jpeg", ".png"}  # tsui builds the `image` crate with png+jpeg only
+
+
+def tsui_candidates(cfg: ShutterConfig, monitor: str = "all") -> list[Path]:
+    """Still images Tsui can decode, honoring the monitor folder override and active playlist."""
     override = cfg.monitors.get(monitor) if monitor != "all" else None
     folder = (override.folder_path if override and override.enabled else "") or cfg.folder_path
-    files = list_media_files(folder, media_kind="images")
+    playlist = next((p for p in cfg.playlists if p.name == cfg.active_playlist), None)
+    files = (
+        filter_for_playlist(folder, playlist)
+        if playlist and cfg.active_playlist
+        else list_media_files(folder)
+    )
+    return [f for f in files if f.suffix.lower() in TSUI_EXTS]
+
+
+def pick_next(
+    files: list[Path], *, random_order: bool, last: Path | None = None, index: int = 0
+) -> tuple[Path | None, int]:
+    """Return (choice, next_index). Random avoids repeating `last`; sequential wraps at `index`."""
     if not files:
-        raise RuntimeError(f"no images in {folder}")
+        return None, index
+    if random_order:
+        pool = [f for f in files if f != last] or files
+        return random.choice(pool), index
+    return files[index % len(files)], (index % len(files)) + 1
+
+
+def _tsui_next(monitor: str, cfg: ShutterConfig) -> None:
+    """Tsui has no slideshow plugin: pick a random still image and push it."""
+    files = tsui_candidates(cfg, monitor)
+    if not files:
+        raise RuntimeError("no images (Tsui supports jpg/png only) in the configured folder")
     ok, msg = tsui_set_wallpaper(monitor, random.choice(files))
     if not ok:
         raise RuntimeError(f"tsui: {msg}")
