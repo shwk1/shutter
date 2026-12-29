@@ -43,6 +43,34 @@ Otras opciones:
 ./shutter.sh --version
 ```
 
+## Uso nativo en Shikiri (`shutterd`)
+
+El repositorio incluye un daemon nativo en Rust (`daemon/`, paquete flake `.#shutterd`) que dibuja los fondos directamente sobre `zwlr_layer_shell_v1` (`Layer::Background`) en cada monitor sin depender de KDE ni Plasma.
+
+1. Compila o instala el paquete desde el flake:
+
+```bash
+nix build .#shutterd
+```
+
+2. Añade `shutterd` al `autostart` de `~/.config/shikiri/config.toml` y **deja sin definir la clave `wallpaper` de Shikiri** (para que `swaybg` no compita por la capa de fondo):
+
+```toml
+# No definir `wallpaper = ...` aquí cuando usas shutterd.
+autostart = [ ["shutterd"] ]
+```
+
+3. `shutterd` lee y recarga en vivo `~/.config/shutter/config.json` (editado con la interfaz de Shutter) y escucha comandos en `$XDG_RUNTIME_DIR/shutter.sock` (`0600`):
+
+```bash
+shutterd next [--monitor DP-1]
+shutterd pause [--monitor DP-1]
+shutterd resume [--monitor DP-1]
+shutterd reload
+shutterd set /ruta/a/imagen.png [--monitor DP-1]
+shutterd status
+```
+
 ## Comunicación con el plugin
 
 Shutter no ejecuta ningún daemon propio. Intercambia estado mediante dos archivos que el plugin observa con `inotify`:

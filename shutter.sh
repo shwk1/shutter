@@ -86,6 +86,35 @@ except Exception:
 PYEOF
         fi
       fi
+      # Route directly to native shutterd when its socket is active; keep Plasma fallback intact.
+      SHUTTER_SOCK="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/shutter.sock"
+      if [ -S "$SHUTTER_SOCK" ]; then
+        if command -v shutterd >/dev/null 2>&1; then
+          if [ "$ACTION" = "reload" ]; then
+            shutterd --socket "$SHUTTER_SOCK" reload && exit 0
+          else
+            shutterd --socket "$SHUTTER_SOCK" "$ACTION" --monitor "$MONITOR" && exit 0
+          fi
+        elif command -v python3 >/dev/null 2>&1; then
+          if python3 - "$SHUTTER_SOCK" "$ACTION" "$MONITOR" <<'PYEOF'
+import socket, sys
+sock_path, action, mon = sys.argv[1], sys.argv[2], sys.argv[3]
+wire = "reload\n" if action == "reload" else f"{action} {mon}\n"
+try:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(2)
+        s.connect(sock_path)
+        s.sendall(wire.encode("utf-8"))
+        reply = s.makefile("rb").readline(4096).decode("utf-8", "replace").strip()
+except OSError:
+    sys.exit(1)
+sys.exit(0 if (reply == "OK" or reply.startswith("OK ")) else 1)
+PYEOF
+          then
+            exit 0
+          fi
+        fi
+      fi
       NOW_NS="$(date +%s%N)"
       # Microseconds stay below JS Number.MAX_SAFE_INTEGER (2^53 - 1)
       NOW_US="$((NOW_NS / 1000))"

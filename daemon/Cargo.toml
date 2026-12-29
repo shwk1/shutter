@@ -1,0 +1,33 @@
+[package]
+name = "shutterd"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Native Wayland layer-shell wallpaper daemon and CLI for Shutter"
+
+[dependencies]
+# Wayland core protocol client (compositor, shm, output v4 connector names, surface, frame callbacks).
+wayland-client = "0.31"
+# wlr-layer-shell-unstable-v1 protocol bindings for Layer::Background surfaces.
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+# Pure-Rust decoding and resizing for PNG, JPEG, WebP, BMP, and GIF with allocation limits.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
+# Deserializing Shutter's existing config.json and serializing status replies.
+serde_json = "1"
+# Linux syscalls (poll, memfd_create, mmap, inotify, signalfd, localtime_r, chmod).
+libc = "0.2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"

@@ -49,8 +49,25 @@
         mesa
         vulkan-loader
       ];
+      shutterd = pkgs.rustPlatform.buildRustPackage {
+        pname = "shutterd";
+        version = "0.1.0";
+        src = ./daemon;
+        cargoLock.lockFile = ./daemon/Cargo.lock;
+        meta = with pkgs.lib; {
+          description = "Native Wayland layer-shell wallpaper daemon and CLI for Shutter";
+          license = licenses.mit;
+          mainProgram = "shutterd";
+          platforms = platforms.linux;
+        };
+      };
     in
     {
+      packages.${system} = {
+        inherit shutterd;
+        default = shutterd;
+      };
+
       devShells.${system}.default = pkgs.mkShell {
         name = "shutter-dev";
 
@@ -58,6 +75,10 @@
           python312
           uv
           git
+          cargo
+          rustc
+          clippy
+          rustfmt
         ];
 
         env = {
