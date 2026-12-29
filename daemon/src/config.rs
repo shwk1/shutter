@@ -133,41 +133,29 @@ impl TransitionConfig {
                 other => other,
             }
         }
+        let resolve_single = |raw: &str, warned: &mut HashSet<String>| match normalize(raw) {
+            "none" => (TransitionKind::Cut, 0, self.easing),
+            "crossfade" => (TransitionKind::Crossfade, self.duration_ms, self.easing),
+            other => {
+                if warned.insert(other.to_string()) {
+                    eprintln!(
+                        "shutterd: transition '{other}' is not implemented yet; falling back to crossfade"
+                    );
+                }
+                (TransitionKind::Crossfade, self.duration_ms, self.easing)
+            }
+        };
         match self.mode.as_str() {
-            "single" => match normalize(self.kind_name.as_str()) {
-                "none" => (TransitionKind::Cut, 0, self.easing),
-                "crossfade" => (TransitionKind::Crossfade, self.duration_ms, self.easing),
-                other => {
-                    if warned.insert(other.to_string()) {
-                        eprintln!(
-                            "shutterd: transition '{other}' is not implemented yet; falling back to crossfade"
-                        );
-                    }
-                    (TransitionKind::Crossfade, self.duration_ms, self.easing)
-                }
-            },
-            "random_pool" | "cycle_pool" => {
-                if self.pool.is_empty() {
-                    return match normalize(self.kind_name.as_str()) {
-                        "none" => (TransitionKind::Cut, 0, self.easing),
-                        "crossfade" => (TransitionKind::Crossfade, self.duration_ms, self.easing),
-                        other => {
-                            if warned.insert(other.to_string()) {
-                                eprintln!(
-                                    "shutterd: transition '{other}' is not implemented yet; falling back to crossfade"
-                                );
-                            }
-                            (TransitionKind::Crossfade, self.duration_ms, self.easing)
-                        }
-                    };
-                }
-                let mut newly_warned = Vec::new();
-                for item in &self.pool {
-                    let norm = normalize(item.as_str());
-                    if norm != "none" && norm != "crossfade" && warned.insert(norm.to_string()) {
-                        newly_warned.push(norm);
-                    }
-                }
+            "single" => resolve_single(&self.kind_name, warned),
+            "random_pool" | "cycle_pool" if !self.pool.is_empty() => {
+                let newly_warned: Vec<&str> = self
+                    .pool
+                    .iter()
+                    .map(|s| normalize(s.as_str()))
+                    .filter(|&norm| {
+                        norm != "none" && norm != "crossfade" && warned.insert(norm.to_string())
+                    })
+                    .collect();
                 if !newly_warned.is_empty() {
                     eprintln!(
                         "shutterd: transition mode '{}' includes unimplemented transitions ({}); falling back to crossfade",
@@ -177,14 +165,7 @@ impl TransitionConfig {
                 }
                 (TransitionKind::Crossfade, self.duration_ms, self.easing)
             }
-            "random_all" => {
-                if warned.insert("random_all".to_string()) {
-                    eprintln!(
-                        "shutterd: transition mode 'random_all' is not implemented yet; falling back to crossfade"
-                    );
-                }
-                (TransitionKind::Crossfade, self.duration_ms, self.easing)
-            }
+            "random_pool" | "cycle_pool" => resolve_single(&self.kind_name, warned),
             other => {
                 if warned.insert(other.to_string()) {
                     eprintln!(
@@ -240,12 +221,6 @@ pub struct ShutterConfig {
     pub monitors: HashMap<String, MonitorOverride>,
     pub playlists: Vec<Playlist>,
     pub schedules: Vec<ScheduleRule>,
-}
-
-impl ShutterConfig {
-    pub fn has_enabled_schedules(&self) -> bool {
-        self.schedules.iter().any(|r| r.enabled)
-    }
 }
 
 impl Default for ShutterConfig {

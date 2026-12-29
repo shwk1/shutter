@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export PATH="/run/current-system/sw/bin:$HOME/.nix-profile/bin:/etc/profiles/per-user/${USER:-$(id -un)}/bin:${PATH:-/usr/bin:/bin}"
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SELF_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
+ROOT="$(cd "$(dirname "$SELF_PATH")" && pwd)"
 
 # Fast path (<10 ms) for global hotkeys:
 #   ./shutter.sh --command next|pause|resume|reload [--monitor KEY]

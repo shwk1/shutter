@@ -110,3 +110,31 @@ def test_shutter_sh_fast_path_reaches_shutterd(runtime: Path, tmp_path: Path) ->
         assert not (tmp_path / "cfg" / "shutter" / "command.json").exists()
     finally:
         srv.close()
+
+
+def test_shutter_sh_via_symlink_without_shutterd_in_path_reaches_daemon(
+    runtime: Path, tmp_path: Path
+) -> None:
+    srv = FakeShutterd(runtime / "shutter.sock")
+    link = tmp_path / "shutter-link"
+    link.symlink_to(SHUTTER_SH)
+    try:
+        env = {
+            "PATH": "/run/current-system/sw/bin:/usr/bin:/bin",
+            "HOME": str(tmp_path),
+            "XDG_RUNTIME_DIR": str(runtime),
+            "XDG_CONFIG_HOME": str(tmp_path / "cfg"),
+        }
+        res = subprocess.run(
+            [str(link), "--command", "next", "--monitor", "DP-1"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr
+        assert srv.requests == ["next DP-1"]
+        assert not (tmp_path / "cfg" / "shutter" / "command.json").exists()
+    finally:
+        srv.close()

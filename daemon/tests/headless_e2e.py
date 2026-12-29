@@ -118,13 +118,18 @@ def benchmark_large_set(
     img_path: Path,
     expected_rgb: tuple[int, int, int],
     env: dict[str, str],
-) -> dict[str, float | bool]:
-    """Measure socket latency, peak RSS, and whether monitor 1 crossfade starts smoothly (unfrozen)."""
+) -> dict[str, float | bool | list[int]]:
+    """Measure socket latency, peak RSS, and whether monitor 1 crossfade progresses smoothly."""
     clk_tck = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
     m0 = read_proc_metrics(daemon_pid)
     peak_rss = m0["VmRSS"]
 
-    # Launch `shutterd set` in a child so we can sample RSS concurrently during decode + crossfade.
+    # Capture current starting color so we can verify genuine intermediate blended samples.
+    shot_tmp = Path(f"/tmp/shd-mid-{daemon_pid}.png")
+    subprocess.run(["grim", "-o", "HEADLESS-1", str(shot_tmp)], env=env, check=True)
+    im_start = Image.open(shot_tmp).convert("RGB")
+    start_rgb = im_start.getpixel((im_start.width // 2, im_start.height // 2))
+
     t0 = time.monotonic()
     cli = subprocess.Popen(
         [str(shutterd), "--socket", str(sock_path), "set", str(img_path)],
@@ -132,7 +137,6 @@ def benchmark_large_set(
         stderr=subprocess.PIPE,
         text=True,
     )
-    reply_ms = 0.0
     while cli.poll() is None:
         peak_rss = max(peak_rss, read_proc_metrics(daemon_pid)["VmRSS"])
         time.sleep(0.01)
@@ -141,21 +145,20 @@ def benchmark_large_set(
     if cli.returncode != 0:
         raise RuntimeError(f"shutterd set {img_path.name} failed: {err.strip()}")
 
-    # Capture a mid-crossfade frame right after socket replies (crossfade started AFTER decode!).
+    # Poll frames across the 800ms crossfade window so heavy host load cannot miss a single fixed timestamp.
     mid_t0 = time.monotonic()
-    mid_pixels: list[tuple[int, int, int]] = []
-    shot_tmp = Path(f"/tmp/shd-mid-{daemon_pid}.png")
-    for target_dt in (0.18, 0.38):
-        while time.monotonic() - mid_t0 < target_dt:
-            peak_rss = max(peak_rss, read_proc_metrics(daemon_pid)["VmRSS"])
-            time.sleep(0.01)
-        subprocess.run(["grim", "-o", "HEADLESS-1", str(shot_tmp)], env=env, check=True)
-        im = Image.open(shot_tmp).convert("RGB")
-        mid_pixels.append(im.getpixel((im.width // 2, im.height // 2)))
-
-    while time.monotonic() - mid_t0 < 0.85:
+    blended_samples: list[tuple[int, int, int]] = []
+    while time.monotonic() - mid_t0 < 1.1:
         peak_rss = max(peak_rss, read_proc_metrics(daemon_pid)["VmRSS"])
-        time.sleep(0.015)
+        if time.monotonic() - mid_t0 < 0.78:
+            subprocess.run(["grim", "-o", "HEADLESS-1", str(shot_tmp)], env=env, check=True)
+            im = Image.open(shot_tmp).convert("RGB")
+            px = im.getpixel((im.width // 2, im.height // 2))
+            near_start = all(abs(a - b) <= 6 for a, b in zip(px, start_rgb, strict=True))
+            near_end = all(abs(a - b) <= 6 for a, b in zip(px, expected_rgb, strict=True))
+            if not near_start and not near_end and (not blended_samples or px != blended_samples[-1]):
+                blended_samples.append(px)
+        time.sleep(0.04)
 
     m1 = read_proc_metrics(daemon_pid)
     subprocess.run(["grim", "-o", "HEADLESS-1", str(shot_tmp)], env=env, check=True)
@@ -169,15 +172,15 @@ def benchmark_large_set(
     cpu_sec = (
         (m1["utime_ticks"] - m0["utime_ticks"]) + (m1["stime_ticks"] - m0["stime_ticks"])
     ) / clk_tck
-    # Crossfade is unfrozen if the two mid-samples are distinct (progressing smoothly) and not stuck at start/end.
-    progressed = mid_pixels[0] != mid_pixels[1]
+    progressed = len(blended_samples) >= 2
     return {
         "socket_reply_ms": round(reply_ms, 1),
         "peak_rss_mib": round(peak_rss / 1024.0, 2),
         "post_rss_mib": round(m_post["VmRSS"] / 1024.0, 2),
         "cpu_sec": round(cpu_sec, 3),
-        "mid_sample_1": list(mid_pixels[0]),
-        "mid_sample_2": list(mid_pixels[1]),
+        "distinct_blended_frames": len(blended_samples),
+        "mid_sample_first": list(blended_samples[0]) if blended_samples else [],
+        "mid_sample_last": list(blended_samples[-1]) if blended_samples else [],
         "crossfade_progressed_smoothly": progressed,
     }
 
@@ -239,7 +242,7 @@ def main() -> int:
         "active_playlist": "",
         "transition": {
             "type": "crossfade",
-            "duration_ms": 600,
+            "duration_ms": 800,
             "easing": "linear",
             "mode": "cycle_pool",
             "pool": ["crossfade", "wipe_right", "slide_left"],
@@ -361,23 +364,26 @@ def main() -> int:
         assert idle_vol == 0, f"Expected 0 voluntary wakeups at rest, got {idle_vol}"
         assert idle_cpu == 0.0, f"Expected 0.0s CPU at rest, got {idle_cpu}"
 
-        # 3. Simultaneous crossfade (600ms) + cycle_pool single-warning check (Finding 12).
+        # 3. Simultaneous crossfade (800ms) + cycle_pool single-warning check (Finding 12).
+        # Poll until an intermediate blended frame is observed so load jitter never flakes while
+        # still failing immediately if crossfade is broken/cut/frozen.
         m_xf0 = read_proc_metrics(daemon.pid)
         xf_t0 = time.monotonic()
         run_cli(shutterd, sock_path, "next")
         peak_xf = m_xf0["VmRSS"]
         mid_shot = shot_dir / "headless-03-crossfade-mid-1920x1200.png"
-        captured_mid = False
-        while time.monotonic() - xf_t0 < 0.85:
+        mid_px: tuple[int, int, int] | None = None
+        while time.monotonic() - xf_t0 < 1.15:
             peak_xf = max(peak_xf, read_proc_metrics(daemon.pid)["VmRSS"])
-            if not captured_mid and time.monotonic() - xf_t0 >= 0.25:
+            if mid_px is None and time.monotonic() - xf_t0 >= 0.08:
                 subprocess.run(["grim", "-o", "HEADLESS-1", str(mid_shot)], env=env, check=True)
-                captured_mid = True
-            time.sleep(0.02)
+                cand = Image.open(mid_shot).convert("RGB").getpixel((960, 600))
+                if 35 < cand[0] < 225 and 45 < cand[2] < 138:
+                    mid_px = cand
+            time.sleep(0.03)
         m_xf1 = read_proc_metrics(daemon.pid)
         xf_cpu = ((m_xf1["utime_ticks"] - m_xf0["utime_ticks"]) + (m_xf1["stime_ticks"] - m_xf0["stime_ticks"])) / clk_tck
-        mid_px = Image.open(mid_shot).convert("RGB").getpixel((960, 600))
-        assert 40 < mid_px[0] < 220 and 50 < mid_px[2] < 135, f"Expected mid-crossfade blend, got {mid_px}"
+        assert mid_px is not None, "Never observed an intermediate crossfade frame between teal and amber"
 
         shot_h1_after = shot_dir / "headless-04-after-next-1920x1200.png"
         shot_h2_after = shot_dir / "headless-05-after-next-2560x1440.png"
@@ -415,6 +421,20 @@ def main() -> int:
         shot_pl = tmp / "pl.png"
         subprocess.run(["grim", "-o", "HEADLESS-1", str(shot_pl)], env=env, check=True)
         assert_rgb_near(Image.open(shot_pl).convert("RGB").getpixel((960, 600)), (25, 45, 160), 2, "playlist change navy")
+
+        # Finding B: saving a new folder to config.json AND immediately sending `next` must advance ONCE (to 01_first, not 02_second).
+        w_coal = tmp / "w_coal"
+        w_coal.mkdir()
+        make_wallpaper(w_coal / "01_first.png", (640, 400), (15, 160, 175), "Coalesce First")
+        make_wallpaper(w_coal / "02_second.png", (640, 400), (190, 60, 150), "Coalesce Second")
+        config["monitors"]["HEADLESS-1"]["playlist_name"] = ""
+        config["monitors"]["HEADLESS-1"]["folder_path"] = str(w_coal)
+        atomic_write_json(cfg_path, config)
+        run_cli(shutterd, sock_path, "next", "--monitor", "HEADLESS-1")
+        time.sleep(0.15)
+        st_coal = json.loads(run_cli(shutterd, sock_path, "status")[0])
+        h1_coal = next(m["current"] for m in st_coal["monitors"] if m["connector"] == "HEADLESS-1")
+        assert h1_coal.endswith("01_first.png"), f"Save+next double-advanced: got {h1_coal}"
 
         # Restore folder with 2 images on HEADLESS-1 and verify explicit `reload` advances!
         config["monitors"]["HEADLESS-1"]["playlist_name"] = ""

@@ -28,13 +28,16 @@ use crate::shm::ShmSlot;
 const FRAME_FALLBACK_TIMEOUT: Duration = Duration::from_millis(100);
 /// Maximum sleep between schedule checks when enabled schedules exist (handles suspend/resume).
 const SCHEDULE_MAX_SLEEP_SECS: u64 = 60;
+/// Debounce window for `config.json` inotify events so a GUI save + immediate command coalesce
+/// (matches Plasma `main.qml:575-580`).
+const CONFIG_RELOAD_DEBOUNCE: Duration = Duration::from_millis(30);
 
-/// Per-batch cache: decodes each source file at most once (even across different monitor sizes)
-/// and shares scaled `Rc<Vec<u32>>` buffers when monitors match `(path, size, fill_mode)`.
-/// Dropped right after Phase 1 decode so full-resolution `DynamicImage`s never stay resident.
+/// Per-batch cache: keeps only the last full-resolution `DynamicImage` (O(1) peak source RAM
+/// across distinct huge wallpapers) while sharing scaled `Rc<Vec<u32>>` buffers when monitors
+/// match `(path, size, fill_mode)`.
 #[derive(Default)]
 struct DecodeCache {
-    decoded: HashMap<PathBuf, image::DynamicImage>,
+    last_decoded: Option<(PathBuf, image::DynamicImage)>,
     scaled: HashMap<(PathBuf, u32, u32, FillMode), Rc<Vec<u32>>>,
 }
 
@@ -57,28 +60,20 @@ impl DecodeCache {
         if let Some(hit) = self.scaled.get(&key) {
             return Ok(Rc::clone(hit));
         }
-        if !self.decoded.contains_key(path) {
+        if self.last_decoded.as_ref().is_none_or(|(p, _)| p != path) {
+            // Drop previous full-resolution source before decoding the next one.
+            self.last_decoded = None;
             let img = decode_image_bounded(path)?;
-            self.decoded.insert(path.to_path_buf(), img);
+            self.last_decoded = Some((path.to_path_buf(), img));
         }
-        let img = self
-            .decoded
-            .get(path)
+        let (_, img) = self
+            .last_decoded
+            .as_ref()
             .ok_or_else(|| "decoded image cache miss".to_string())?;
         let pixels = Rc::new(scale_to_xrgb8888(img, dst_w, dst_h, fill_mode));
         self.scaled.insert(key, Rc::clone(&pixels));
         Ok(pixels)
     }
-}
-
-fn decode_cached(
-    cache: &mut DecodeCache,
-    path: &Path,
-    dst_w: u32,
-    dst_h: u32,
-    fill_mode: FillMode,
-) -> Result<Rc<Vec<u32>>, String> {
-    cache.get_or_render(path, dst_w, dst_h, fill_mode)
 }
 
 fn effective_source_folder(policy: &EffectivePolicy) -> PathBuf {
@@ -105,6 +100,10 @@ impl MonitorSourceSnapshot {
             fill_mode: policy.fill_mode,
         }
     }
+
+    fn playlist_name(&self) -> Option<&str> {
+        self.playlist.as_ref().map(|p| p.name.as_str())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,18 +113,55 @@ enum ReloadAction {
     Keep,
 }
 
+/// Decide what a monitor should do on config reload:
+/// - `force_advance`, missing current image, folder change, or playlist name change -> `Advance`
+/// - Editing filters on the same active playlist -> `Advance` ONLY if the current image no longer
+///   matches the updated playlist (avoids changing the wallpaper on every keystroke while typing).
+/// - Only `fill_mode` changed -> `Rerender`.
 fn decide_reload_action(
     force_advance: bool,
     has_current: bool,
+    current_still_matches: bool,
     old: &MonitorSourceSnapshot,
     new: &MonitorSourceSnapshot,
 ) -> ReloadAction {
-    if force_advance || !has_current || old.folder != new.folder || old.playlist != new.playlist {
+    if force_advance
+        || !has_current
+        || old.folder != new.folder
+        || old.playlist_name() != new.playlist_name()
+        || (old.playlist != new.playlist && !current_still_matches)
+    {
         ReloadAction::Advance
     } else if old.fill_mode != new.fill_mode {
         ReloadAction::Rerender
     } else {
         ReloadAction::Keep
+    }
+}
+
+/// Decide whether a monitor should advance due to a schedule rule change, updating `last_schedule`.
+/// Covers `None -> Some(rule)`, `Some(rule) -> None`, and `Some(r1) -> Some(r2)` even with equal names.
+fn schedule_should_advance(
+    last_schedule: &mut Option<ScheduleRule>,
+    active_schedule: Option<ScheduleRule>,
+    manual_pin: bool,
+) -> bool {
+    if active_schedule == *last_schedule {
+        return false;
+    }
+    *last_schedule = active_schedule;
+    !manual_pin
+}
+
+/// Update `last_schedule` on config reload ONLY when the reload actually advances the monitor.
+/// Preserves pending schedule changes that began while paused (e.g. GUI pause -> rule starts -> GUI resume).
+fn update_schedule_on_reload(
+    action: ReloadAction,
+    last_schedule: &mut Option<ScheduleRule>,
+    active_schedule: Option<ScheduleRule>,
+) {
+    if action == ReloadAction::Advance {
+        *last_schedule = active_schedule;
     }
 }
 
@@ -316,6 +352,7 @@ struct DaemonState {
     next_buffer_id: u64,
     warned_transitions: HashSet<String>,
     warned_empty_folders: HashSet<PathBuf>,
+    pending_config_reload: Option<Instant>,
     dirty_outputs: bool,
     should_quit: bool,
 }
@@ -334,6 +371,7 @@ impl DaemonState {
             next_buffer_id: 1,
             warned_transitions: HashSet::new(),
             warned_empty_folders: HashSet::new(),
+            pending_config_reload: None,
             dirty_outputs: false,
             should_quit: false,
         }
@@ -660,6 +698,8 @@ impl DaemonState {
         }
         let now = Instant::now();
         let now_mins = LocalClock::now().minutes_since_midnight;
+        let active_sched =
+            config::resolve_active_schedule(&self.config.schedules, now_mins).cloned();
         let mut cache = DecodeCache::new();
         let mut prepared = Vec::with_capacity(indices.len());
 
@@ -667,6 +707,7 @@ impl DaemonState {
             if !self.monitors[idx].configured {
                 continue;
             }
+            self.monitors[idx].last_schedule = active_sched.clone();
             let policy = self.policy_for(&self.monitors[idx], now_mins);
             let (buf_w, buf_h) = self.monitors[idx].buffer_size();
             let candidates = config::candidates_for_policy(&policy);
@@ -681,7 +722,7 @@ impl DaemonState {
                 if let Some(fb) = policy.fallback_image
                     && self.monitors[idx].current_path.as_deref() != Some(fb.as_path())
                 {
-                    match decode_cached(&mut cache, &fb, buf_w, buf_h, policy.fill_mode) {
+                    match cache.get_or_render(&fb, buf_w, buf_h, policy.fill_mode) {
                         Ok(pixels) => prepared.push(PreparedApply {
                             idx,
                             path: fb,
@@ -705,7 +746,7 @@ impl DaemonState {
             let mut applied = false;
             for cand_idx in order {
                 let path = candidates[cand_idx].clone();
-                match decode_cached(&mut cache, &path, buf_w, buf_h, policy.fill_mode) {
+                match cache.get_or_render(&path, buf_w, buf_h, policy.fill_mode) {
                     Ok(pixels) => {
                         self.monitors[idx]
                             .selector
@@ -729,7 +770,7 @@ impl DaemonState {
             }
 
             if !applied && let Some(fb) = policy.fallback_image {
-                match decode_cached(&mut cache, &fb, buf_w, buf_h, policy.fill_mode) {
+                match cache.get_or_render(&fb, buf_w, buf_h, policy.fill_mode) {
                     Ok(pixels) => prepared.push(PreparedApply {
                         idx,
                         path: fb,
@@ -766,7 +807,7 @@ impl DaemonState {
         for &idx in indices {
             let (buf_w, buf_h) = self.monitors[idx].buffer_size();
             let fill_mode = self.policy_for(&self.monitors[idx], now_mins).fill_mode;
-            match decode_cached(&mut cache, path, buf_w, buf_h, fill_mode) {
+            match cache.get_or_render(path, buf_w, buf_h, fill_mode) {
                 Ok(pixels) => {
                     self.monitors[idx].manual_pin = true;
                     self.rearm_timer(idx, now, now_mins);
@@ -801,7 +842,7 @@ impl DaemonState {
             let (buf_w, buf_h) = self.monitors[idx].buffer_size();
             let fill_mode = self.policy_for(&self.monitors[idx], now_mins).fill_mode;
             let mut cache = DecodeCache::new();
-            match decode_cached(&mut cache, &cur, buf_w, buf_h, fill_mode) {
+            match cache.get_or_render(&cur, buf_w, buf_h, fill_mode) {
                 Ok(pixels) => {
                     self.apply_prepared_batch(
                         vec![PreparedApply {
@@ -823,7 +864,14 @@ impl DaemonState {
         }
     }
 
-    fn reload_config(&mut self, force_advance: bool, qh: &QueueHandle<Self>) -> Result<(), String> {
+    /// Reload `config.json`. Monitors in `skip_advance` are updated in-place without advancing
+    /// so an immediately following `next` command coalesces into a single transition (Finding B).
+    fn reload_config(
+        &mut self,
+        force_advance: bool,
+        skip_advance: &[usize],
+        qh: &QueueHandle<Self>,
+    ) -> Result<(), String> {
         let mut new_cfg = config::load_config(&self.config_path)?;
         let now = Instant::now();
         let now_mins = LocalClock::now().minutes_since_midnight;
@@ -854,19 +902,36 @@ impl DaemonState {
             if config_paused_changed {
                 self.monitors[i].paused_override = None;
             }
-            self.monitors[i].last_schedule = active_sched.clone();
             if !self.monitors[i].configured {
                 continue;
             }
             self.rearm_timer(i, now, now_mins);
-            let new_snap =
-                MonitorSourceSnapshot::from_policy(&self.policy_for(&self.monitors[i], now_mins));
-            match decide_reload_action(
+            let new_policy = self.policy_for(&self.monitors[i], now_mins);
+            let new_snap = MonitorSourceSnapshot::from_policy(&new_policy);
+            let current_still_matches = self.monitors[i].current_path.as_ref().is_some_and(|cur| {
+                if old_snap.playlist == new_snap.playlist {
+                    true
+                } else {
+                    config::candidates_for_policy(&new_policy).contains(cur)
+                }
+            });
+            let action = decide_reload_action(
                 force_advance,
                 self.monitors[i].current_path.is_some(),
+                current_still_matches,
                 old_snap,
                 &new_snap,
-            ) {
+            );
+            // Only mark the active schedule as applied when this reload actually advances (Finding A).
+            update_schedule_on_reload(
+                action,
+                &mut self.monitors[i].last_schedule,
+                active_sched.clone(),
+            );
+            if skip_advance.contains(&i) {
+                continue;
+            }
+            match action {
                 ReloadAction::Advance => to_advance.push(i),
                 ReloadAction::Rerender => to_rerender.push(i),
                 ReloadAction::Keep => {}
@@ -912,6 +977,16 @@ impl DaemonState {
 
     fn check_timers_and_schedules(&mut self, qh: &QueueHandle<Self>) {
         let now = Instant::now();
+
+        if let Some(due) = self.pending_config_reload
+            && now >= due
+        {
+            self.pending_config_reload = None;
+            if let Err(e) = self.reload_config(false, &[], qh) {
+                eprintln!("shutterd: live config reload failed: {e}");
+            }
+        }
+
         let clock = LocalClock::now();
         let active_sched =
             config::resolve_active_schedule(&self.config.schedules, clock.minutes_since_midnight)
@@ -934,14 +1009,14 @@ impl DaemonState {
                 continue;
             }
 
-            // Advance immediately whenever the active schedule rule changes, including None -> Some
-            // and transitions between two distinct rules that share a name (Finding 1).
-            if active_sched != self.monitors[i].last_schedule {
-                self.monitors[i].last_schedule = active_sched.clone();
-                if !self.monitors[i].manual_pin {
-                    due_indices.push(i);
-                    continue;
-                }
+            let manual_pin = self.monitors[i].manual_pin;
+            if schedule_should_advance(
+                &mut self.monitors[i].last_schedule,
+                active_sched.clone(),
+                manual_pin,
+            ) {
+                due_indices.push(i);
+                continue;
             }
 
             if let Some(due) = self.monitors[i].next_slide_at
@@ -967,15 +1042,24 @@ impl DaemonState {
                 if targets.is_empty() && monitor != "all" {
                     return format!("ERR no matching monitor '{monitor}'");
                 }
+                // Coalesce any pending config.json save so GUI save+next advances once (Finding B).
+                if self.pending_config_reload.take().is_some()
+                    && let Err(e) = self.reload_config(false, &targets, qh)
+                {
+                    eprintln!("shutterd: live config reload failed: {e}");
+                }
                 self.advance_monitors(&targets, true, qh);
                 "OK".to_string()
             }
             Command::Pause { monitor } => self.set_paused(&monitor, true),
             Command::Resume { monitor } => self.set_paused(&monitor, false),
-            Command::Reload => match self.reload_config(true, qh) {
-                Ok(()) => "OK".to_string(),
-                Err(e) => format!("ERR {e}"),
-            },
+            Command::Reload => {
+                self.pending_config_reload = None;
+                match self.reload_config(true, &[], qh) {
+                    Ok(()) => "OK".to_string(),
+                    Err(e) => format!("ERR {e}"),
+                }
+            }
             Command::Set { monitor, path } => {
                 if !path.is_file() {
                     return format!("ERR file not found: {}", path.display());
@@ -1028,7 +1112,10 @@ impl DaemonState {
     /// Caps sleep to 60 s ONLY when enabled schedules exist, so suspend/resume cannot miss rules.
     fn poll_timeout_ms(&self, ipc_deadline: Option<Instant>) -> libc::c_int {
         let now = Instant::now();
-        let mut earliest: Option<Instant> = ipc_deadline;
+        let mut earliest: Option<Instant> = match (ipc_deadline, self.pending_config_reload) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
 
         let mut any_unpaused_configured = false;
         for mon in &self.monitors {
@@ -1053,7 +1140,6 @@ impl DaemonState {
         }
 
         if any_unpaused_configured
-            && self.config.has_enabled_schedules()
             && let Some(secs) = schedule_sleep_secs(&self.config.schedules, LocalClock::now())
         {
             let d = now + Duration::from_secs(secs);
@@ -1486,20 +1572,27 @@ pub fn run_daemon(config_path: PathBuf, socket_path: PathBuf) -> Result<(), Stri
             break;
         }
 
-        if poll_rc > 0 && (fds[1].revents & libc::POLLIN) != 0 {
-            ipc.accept_ready();
-        }
-        ipc.poll_clients(|cmd| state.handle_command(cmd, &qh));
-
         if let Some(iidx) = inotify_idx
             && let Some(ifd) = &inotify_fd
             && poll_rc > 0
             && (fds[iidx].revents & libc::POLLIN) != 0
             && drain_inotify(ifd.as_raw_fd(), &config_filename)
-            && let Err(e) = state.reload_config(false, &qh)
         {
-            eprintln!("shutterd: live config reload failed: {e}");
+            state.pending_config_reload = Some(Instant::now() + CONFIG_RELOAD_DEBOUNCE);
         }
+
+        if poll_rc > 0 && (fds[1].revents & libc::POLLIN) != 0 {
+            ipc.accept_ready();
+        }
+        ipc.poll_clients(|cmd| {
+            // Drain any already-queued inotify write before handling next/reload so save+cmd coalesce.
+            if let Some(ifd) = &inotify_fd
+                && drain_inotify(ifd.as_raw_fd(), &config_filename)
+            {
+                state.pending_config_reload = Some(Instant::now() + CONFIG_RELOAD_DEBOUNCE);
+            }
+            state.handle_command(cmd, &qh)
+        });
     }
 
     Ok(())
@@ -1511,22 +1604,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reload_decision_advances_on_force_folder_or_playlist_change() {
+    fn reload_decision_advances_on_force_folder_playlist_or_filter_mismatch() {
         let base = MonitorSourceSnapshot {
             folder: PathBuf::from("/walls/a"),
             playlist: None,
             fill_mode: FillMode::Crop,
         };
         assert_eq!(
-            decide_reload_action(false, true, &base, &base),
+            decide_reload_action(false, true, true, &base, &base),
             ReloadAction::Keep
         );
         assert_eq!(
-            decide_reload_action(true, true, &base, &base),
+            decide_reload_action(true, true, true, &base, &base),
             ReloadAction::Advance
         );
         assert_eq!(
-            decide_reload_action(false, false, &base, &base),
+            decide_reload_action(false, false, true, &base, &base),
             ReloadAction::Advance
         );
 
@@ -1535,22 +1628,43 @@ mod tests {
             ..base.clone()
         };
         assert_eq!(
-            decide_reload_action(false, true, &base, &diff_folder),
+            decide_reload_action(false, true, true, &base, &diff_folder),
             ReloadAction::Advance
         );
 
-        let diff_pl = MonitorSourceSnapshot {
+        let pl_v1 = MonitorSourceSnapshot {
             playlist: Some(Playlist {
                 name: "Night".into(),
                 folder_path: String::new(),
                 media_kind: "images".into(),
-                include_pattern: String::new(),
+                include_pattern: "d".into(),
                 files: Vec::new(),
             }),
             ..base.clone()
         };
         assert_eq!(
-            decide_reload_action(false, true, &base, &diff_pl),
+            decide_reload_action(false, true, true, &base, &pl_v1),
+            ReloadAction::Advance
+        );
+
+        // Finding C: editing filter of the same active playlist keeps current wallpaper if it still matches,
+        // and advances only if the current wallpaper no longer matches the edited filter.
+        let pl_v2 = MonitorSourceSnapshot {
+            playlist: Some(Playlist {
+                name: "Night".into(),
+                folder_path: String::new(),
+                media_kind: "images".into(),
+                include_pattern: "dark".into(),
+                files: Vec::new(),
+            }),
+            ..base.clone()
+        };
+        assert_eq!(
+            decide_reload_action(false, true, true, &pl_v1, &pl_v2),
+            ReloadAction::Keep
+        );
+        assert_eq!(
+            decide_reload_action(false, true, false, &pl_v1, &pl_v2),
             ReloadAction::Advance
         );
 
@@ -1559,7 +1673,7 @@ mod tests {
             ..base.clone()
         };
         assert_eq!(
-            decide_reload_action(false, true, &base, &diff_fill),
+            decide_reload_action(false, true, true, &base, &diff_fill),
             ReloadAction::Rerender
         );
     }
@@ -1590,10 +1704,8 @@ mod tests {
             playlist_name: String::new(),
             folder_path: String::new(),
         }];
-        // Boundary is 7 hours away, but capped at 60 s so suspend/resume catches it within 1 min.
         assert_eq!(schedule_sleep_secs(&enabled_far, clock), Some(60));
 
-        // Boundary 25 s away wakes at 25 s.
         let near = LocalClock {
             minutes_since_midnight: 18 * 60 + 59,
             second: 35,
@@ -1602,28 +1714,48 @@ mod tests {
     }
 
     #[test]
-    fn decode_cache_reuses_buffer_for_same_path_and_size() {
+    fn decode_cache_reuses_scaled_buffer_and_retains_only_last_source() {
         let dir = std::env::temp_dir().join(format!("shutterd-cache-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
-        let img_path = dir.join("c.png");
+        let p1 = dir.join("c1.png");
+        let p2 = dir.join("c2.png");
         let img: image::ImageBuffer<image::Rgb<u8>, Vec<u8>> =
             image::ImageBuffer::from_pixel(16, 16, image::Rgb([10, 20, 30]));
-        img.save(&img_path).expect("save png");
+        img.save(&p1).expect("save png 1");
+        img.save(&p2).expect("save png 2");
 
         let mut cache = DecodeCache::new();
-        let a = decode_cached(&mut cache, &img_path, 32, 32, FillMode::Crop).expect("first");
-        let b = decode_cached(&mut cache, &img_path, 32, 32, FillMode::Crop).expect("cached");
-        let c = decode_cached(&mut cache, &img_path, 64, 32, FillMode::Crop).expect("diff size");
+        let a = cache
+            .get_or_render(&p1, 32, 32, FillMode::Crop)
+            .expect("first");
+        let b = cache
+            .get_or_render(&p1, 32, 32, FillMode::Crop)
+            .expect("cached");
+        let c = cache
+            .get_or_render(&p1, 64, 32, FillMode::Crop)
+            .expect("diff size");
         assert!(Rc::ptr_eq(&a, &b));
         assert!(!Rc::ptr_eq(&a, &c));
-        assert_eq!(cache.decoded.len(), 1);
-        assert_eq!(cache.scaled.len(), 2);
+        assert_eq!(
+            cache.last_decoded.as_ref().map(|(p, _)| p.as_path()),
+            Some(p1.as_path())
+        );
+
+        // Finding D: decoding a second distinct image replaces `last_decoded` instead of accumulating.
+        let _d = cache
+            .get_or_render(&p2, 32, 32, FillMode::Crop)
+            .expect("second img");
+        assert_eq!(
+            cache.last_decoded.as_ref().map(|(p, _)| p.as_path()),
+            Some(p2.as_path())
+        );
+        assert_eq!(cache.scaled.len(), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn schedule_rule_equality_distinguishes_same_name_rules_and_none_to_some() {
-        let r1 = ScheduleRule {
+    fn schedule_decision_covers_none_to_some_same_name_and_resume_after_pause() {
+        let day = ScheduleRule {
             name: "Horario 3".into(),
             enabled: true,
             start_minutes: 7 * 60,
@@ -1631,7 +1763,7 @@ mod tests {
             playlist_name: "Day".into(),
             folder_path: String::new(),
         };
-        let r2 = ScheduleRule {
+        let night = ScheduleRule {
             name: "Horario 3".into(),
             enabled: true,
             start_minutes: 19 * 60,
@@ -1639,8 +1771,47 @@ mod tests {
             playlist_name: "Night".into(),
             folder_path: String::new(),
         };
-        let none: Option<ScheduleRule> = None;
-        assert_ne!(none, Some(r1.clone()));
-        assert_ne!(Some(r1), Some(r2));
+
+        // Finding 1 (747eeda fault): None -> Some(night) must advance immediately.
+        let mut last: Option<ScheduleRule> = None;
+        assert!(schedule_should_advance(
+            &mut last,
+            Some(night.clone()),
+            false
+        ));
+        assert_eq!(last, Some(night.clone()));
+        assert!(!schedule_should_advance(
+            &mut last,
+            Some(night.clone()),
+            false
+        ));
+        // Consecutive rule with identical name -> must advance.
+        assert!(schedule_should_advance(&mut last, Some(day.clone()), false));
+        // Rule ends (Some -> None) -> must advance.
+        assert!(schedule_should_advance(&mut last, None, false));
+        // Manual pin updates last_schedule without advancing.
+        assert!(!schedule_should_advance(
+            &mut last,
+            Some(night.clone()),
+            true
+        ));
+        assert_eq!(last, Some(night.clone()));
+
+        // Finding A (ab68e66 fault): GUI pause -> night rule begins -> GUI resume saves config.json
+        // with ReloadAction::Keep. last_schedule must NOT be overwritten on Keep so the next tick
+        // advances to the night rule immediately!
+        let mut paused_last: Option<ScheduleRule> = Some(day.clone());
+        update_schedule_on_reload(ReloadAction::Keep, &mut paused_last, Some(night.clone()));
+        assert_eq!(paused_last, Some(day));
+        assert!(schedule_should_advance(
+            &mut paused_last,
+            Some(night.clone()),
+            false
+        ));
+
+        // Whereas ReloadAction::Advance DOES stamp last_schedule so it doesn't double-advance.
+        let mut adv_last: Option<ScheduleRule> = None;
+        update_schedule_on_reload(ReloadAction::Advance, &mut adv_last, Some(night.clone()));
+        assert!(!schedule_should_advance(&mut adv_last, Some(night), false));
     }
 }
