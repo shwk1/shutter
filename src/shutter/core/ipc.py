@@ -117,6 +117,42 @@ def save_config_keep_external_paused(cfg: ShutterConfig, seen_paused: bool) -> P
     return save_config(cfg)
 
 
+def shutterd_socket_path() -> Path | None:
+    """Return the native shutterd IPC socket path if it exists, else None."""
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    sock = Path(runtime) / "shutter.sock"
+    return sock if sock.exists() else None
+
+
+def shutterd_send_command(
+    action: str,
+    *,
+    monitor: str = "all",
+    sock_path: Path | None = None,
+) -> tuple[bool, str]:
+    """Send a live command to shutterd (`shutter.sock`); reply is `OK...` or `ERR...`."""
+    if action not in VALID_ACTIONS:
+        return False, f"unsupported action: {action}"
+    target = sock_path or shutterd_socket_path()
+    if target is None:
+        return False, "shutter.sock not found"
+    out = (monitor or "all").strip()
+    if not out or any(c.isspace() for c in out):
+        return False, "invalid monitor key"
+    wire = "reload\n" if action == "reload" else f"{action} {out}\n"
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(2)
+            s.connect(str(target))
+            s.sendall(wire.encode("utf-8"))
+            reply = s.makefile("rb").readline(4096).decode("utf-8", "replace").strip()
+    except OSError as exc:
+        return False, str(exc)
+    if reply == "OK" or reply.startswith("OK "):
+        return True, reply
+    return False, reply or "empty reply from shutterd"
+
+
 def tsui_socket_path() -> Path | None:
     """Return the Tsui IPC socket path if it exists, else None (=> Plasma code path)."""
     runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
@@ -190,16 +226,23 @@ def send_command(
     monitor: str = "all",
     path: Path | None = None,
 ) -> dict[str, Any]:
-    """Write an atomic command JSON picked up live by the Plasma wallpaper plugin."""
+    """Route live commands to shutterd (if running), else Tsui (`next`), else Plasma JSON IPC."""
     if action not in VALID_ACTIONS:
         raise ValueError(f"Unsupported command action: {action}")
+    mon = monitor or "all"
+    if path is None and shutterd_socket_path() is not None:
+        ok, msg = shutterd_send_command(action, monitor=mon)
+        if ok:
+            return {"id": _next_command_id_us(), "action": action, "monitor": mon}
+        if msg.startswith("ERR"):
+            raise RuntimeError(f"shutterd: {msg}")
     if action == "next" and path is None and tsui_socket_path() is not None:
-        _tsui_next(monitor or "all", load_config())
-        return {"id": _next_command_id_us(), "action": action, "monitor": monitor or "all"}
+        _tsui_next(mon, load_config())
+        return {"id": _next_command_id_us(), "action": action, "monitor": mon}
     payload: dict[str, Any] = {
         "id": _next_command_id_us(),
         "action": action,
-        "monitor": monitor or "all",
+        "monitor": mon,
     }
     target = path or command_file_path()
     _atomic_write_json(target, payload)

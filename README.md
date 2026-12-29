@@ -43,9 +43,42 @@ Otras opciones:
 ./shutter.sh --version
 ```
 
-## Comunicación con el plugin
+## Uso nativo en Shikiri (`shutterd`)
 
-Shutter no ejecuta ningún daemon propio. Intercambia estado mediante dos archivos que el plugin observa con `inotify`:
+El repositorio incluye un daemon nativo en Rust (`daemon/`, paquete flake `.#shutterd`) que dibuja los fondos directamente sobre `zwlr_layer_shell_v1` (`Layer::Background`) en cada monitor sin depender de KDE ni Plasma.
+
+1. Compila o instala el paquete desde el flake:
+
+```bash
+nix build .#shutterd
+```
+
+2. Añade `shutterd` al `autostart` de `~/.config/shikiri/config.toml` y **deja sin definir la clave `wallpaper` de Shikiri** (para que `swaybg` no compita por la capa de fondo):
+
+```toml
+# No definir `wallpaper = ...` aquí cuando usas shutterd.
+autostart = [ ["shutterd"] ]
+```
+
+3. `shutterd` lee y recarga en vivo `~/.config/shutter/config.json` (editado con la interfaz de Shutter) y escucha comandos en `$XDG_RUNTIME_DIR/shutter.sock` (`0600`):
+
+```bash
+shutterd next [--monitor DP-1]
+shutterd pause [--monitor DP-1]
+shutterd resume [--monitor DP-1]
+shutterd reload
+shutterd set /ruta/a/imagen.png [--monitor DP-1]
+shutterd status
+```
+
+**Alcance de esta primera versión de `shutterd`:**
+- **Solo imágenes fijas** (PNG, JPEG, WebP, BMP; los GIF muestran únicamente el primer fotograma y los vídeos se omiten).
+- **Solo corte (`none`) y fundido cruzado (`crossfade`)**: las demás transiciones (incluidos modos `cycle_pool`, `random_pool` o `random_all` con transiciones no implementadas) hacen fallback a `crossfade` y avisan una vez en el log.
+- El entorno de desarrollo de Rust vive separado en `nix develop .#daemon` para que abrir la GUI (`./shutter.sh`) no exija descargar el compilador de Rust.
+
+## Comunicación con el plugin (KDE Plasma)
+
+En KDE Plasma, Shutter no ejecuta ningún daemon propio. Intercambia estado mediante dos archivos que el plugin observa con `inotify`:
 
 - `~/.config/shutter/config.json`: configuración persistente.
 - `~/.config/shutter/command.json`: órdenes en vivo (`next`, `pause`, `resume`, `reload`).

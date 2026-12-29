@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export PATH="/run/current-system/sw/bin:$HOME/.nix-profile/bin:/etc/profiles/per-user/${USER:-$(id -un)}/bin:${PATH:-/usr/bin:/bin}"
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SELF_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
+ROOT="$(cd "$(dirname "$SELF_PATH")" && pwd)"
 
 # Fast path (<10 ms) for global hotkeys:
 #   ./shutter.sh --command next|pause|resume|reload [--monitor KEY]
@@ -84,6 +85,27 @@ except Exception:
         os.unlink(tmp)
     raise
 PYEOF
+        fi
+      fi
+      # Route directly to native shutterd when its socket is active; keep Plasma fallback intact.
+      SHUTTER_SOCK="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/shutter.sock"
+      if [ -S "$SHUTTER_SOCK" ]; then
+        if command -v shutterd >/dev/null 2>&1; then
+          if [ "$ACTION" = "reload" ]; then
+            shutterd --socket "$SHUTTER_SOCK" reload && exit 0
+          else
+            shutterd --socket "$SHUTTER_SOCK" "$ACTION" --monitor "$MONITOR" && exit 0
+          fi
+        elif command -v python3 >/dev/null 2>&1; then
+          if PYTHONPATH="$ROOT/src" python3 -c '
+import sys
+from pathlib import Path
+from shutter.core.ipc import shutterd_send_command
+ok, _ = shutterd_send_command(sys.argv[2], monitor=sys.argv[3], sock_path=Path(sys.argv[1]))
+sys.exit(0 if ok else 1)
+' "$SHUTTER_SOCK" "$ACTION" "$MONITOR"; then
+            exit 0
+          fi
         fi
       fi
       NOW_NS="$(date +%s%N)"
