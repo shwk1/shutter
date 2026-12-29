@@ -68,32 +68,42 @@
         default = shutterd;
       };
 
-      devShells.${system}.default = pkgs.mkShell {
-        name = "shutter-dev";
+      devShells.${system} = {
+        default = pkgs.mkShell {
+          name = "shutter-dev";
 
-        packages = with pkgs; [
-          python312
-          uv
-          git
-          cargo
-          rustc
-          clippy
-          rustfmt
-        ];
+          packages = with pkgs; [
+            python312
+            uv
+            git
+          ];
 
-        env = {
-          UV_PYTHON = "${pkgs.python312}/bin/python3";
-          UV_PYTHON_DOWNLOADS = "never";
-          LD_LIBRARY_PATH = "/run/opengl-driver/lib:${pkgs.lib.makeLibraryPath runtimeLibs}";
+          env = {
+            UV_PYTHON = "${pkgs.python312}/bin/python3";
+            UV_PYTHON_DOWNLOADS = "never";
+            LD_LIBRARY_PATH = "/run/opengl-driver/lib:${pkgs.lib.makeLibraryPath runtimeLibs}";
+          };
+
+          shellHook = ''
+            # Avoid Qt plugin ABI mismatch between NixOS system Qt6 and PySide6 wheel
+            unset QT_PLUGIN_PATH
+            unset QML2_IMPORT_PATH
+            unset QT_QPA_PLATFORMTHEME
+            export SHUTTER_ROOT="$PWD"
+          '';
         };
 
-        shellHook = ''
-          # Avoid Qt plugin ABI mismatch between NixOS system Qt6 and PySide6 wheel
-          unset QT_PLUGIN_PATH
-          unset QML2_IMPORT_PATH
-          unset QT_QPA_PLATFORMTHEME
-          export SHUTTER_ROOT="$PWD"
-        '';
+        daemon = pkgs.mkShell {
+          name = "shutterd-dev";
+
+          packages = with pkgs; [
+            cargo
+            rustc
+            clippy
+            rustfmt
+            wayland
+          ];
+        };
       };
     };
 }

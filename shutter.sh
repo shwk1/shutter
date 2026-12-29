@@ -96,21 +96,13 @@ PYEOF
             shutterd --socket "$SHUTTER_SOCK" "$ACTION" --monitor "$MONITOR" && exit 0
           fi
         elif command -v python3 >/dev/null 2>&1; then
-          if python3 - "$SHUTTER_SOCK" "$ACTION" "$MONITOR" <<'PYEOF'
-import socket, sys
-sock_path, action, mon = sys.argv[1], sys.argv[2], sys.argv[3]
-wire = "reload\n" if action == "reload" else f"{action} {mon}\n"
-try:
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-        s.settimeout(2)
-        s.connect(sock_path)
-        s.sendall(wire.encode("utf-8"))
-        reply = s.makefile("rb").readline(4096).decode("utf-8", "replace").strip()
-except OSError:
-    sys.exit(1)
-sys.exit(0 if (reply == "OK" or reply.startswith("OK ")) else 1)
-PYEOF
-          then
+          if PYTHONPATH="$ROOT/src" python3 -c '
+import sys
+from pathlib import Path
+from shutter.core.ipc import shutterd_send_command
+ok, _ = shutterd_send_command(sys.argv[2], monitor=sys.argv[3], sock_path=Path(sys.argv[1]))
+sys.exit(0 if ok else 1)
+' "$SHUTTER_SOCK" "$ACTION" "$MONITOR"; then
             exit 0
           fi
         fi

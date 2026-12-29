@@ -11,11 +11,12 @@ pub const MAX_INTERVAL_MINUTES: u32 = 1440;
 pub const DEFAULT_DURATION_MS: u32 = 650;
 pub const MAX_DURATION_MS: u32 = 5000;
 
-/// Supported static image extensions decoded by the native daemon.
-const STATIC_IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "gif"];
-const ANIMATED_IMAGE_EXTS: &[&str] = &["gif"];
+/// Supported still image extensions (matches Python `media.py` `IMAGE_EXTS`).
+const STILL_IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp"];
+/// Animated image extension whose first frame can be decoded statically.
+const GIF_EXTS: &[&str] = &["gif"];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FillMode {
     Crop,
     Fit,
@@ -121,32 +122,73 @@ impl Default for TransitionConfig {
 
 impl TransitionConfig {
     /// Resolve the requested transition to either `Cut` or `Crossfade`.
-    /// Logs a warning once per distinct unsupported transition name.
+    /// Logs a warning once per distinct unsupported transition name (including inside pools).
     pub fn resolve(&self, warned: &mut HashSet<String>) -> (TransitionKind, u32, Easing) {
         if self.duration_ms == 0 {
             return (TransitionKind::Cut, 0, self.easing);
         }
-        let requested = match self.mode.as_str() {
-            "single" => self.kind_name.as_str(),
-            "random_pool" | "cycle_pool" => self
-                .pool
-                .first()
-                .map(String::as_str)
-                .unwrap_or(self.kind_name.as_str()),
-            "random_all" => "random_all",
-            other => other,
-        };
-        let normalized = match requested {
-            "wipe" => "wipe_right",
-            other => other,
-        };
-        match normalized {
-            "none" => (TransitionKind::Cut, 0, self.easing),
-            "crossfade" => (TransitionKind::Crossfade, self.duration_ms, self.easing),
+        fn normalize(name: &str) -> &str {
+            match name {
+                "wipe" => "wipe_right",
+                other => other,
+            }
+        }
+        match self.mode.as_str() {
+            "single" => match normalize(self.kind_name.as_str()) {
+                "none" => (TransitionKind::Cut, 0, self.easing),
+                "crossfade" => (TransitionKind::Crossfade, self.duration_ms, self.easing),
+                other => {
+                    if warned.insert(other.to_string()) {
+                        eprintln!(
+                            "shutterd: transition '{other}' is not implemented yet; falling back to crossfade"
+                        );
+                    }
+                    (TransitionKind::Crossfade, self.duration_ms, self.easing)
+                }
+            },
+            "random_pool" | "cycle_pool" => {
+                if self.pool.is_empty() {
+                    return match normalize(self.kind_name.as_str()) {
+                        "none" => (TransitionKind::Cut, 0, self.easing),
+                        "crossfade" => (TransitionKind::Crossfade, self.duration_ms, self.easing),
+                        other => {
+                            if warned.insert(other.to_string()) {
+                                eprintln!(
+                                    "shutterd: transition '{other}' is not implemented yet; falling back to crossfade"
+                                );
+                            }
+                            (TransitionKind::Crossfade, self.duration_ms, self.easing)
+                        }
+                    };
+                }
+                let mut newly_warned = Vec::new();
+                for item in &self.pool {
+                    let norm = normalize(item.as_str());
+                    if norm != "none" && norm != "crossfade" && warned.insert(norm.to_string()) {
+                        newly_warned.push(norm);
+                    }
+                }
+                if !newly_warned.is_empty() {
+                    eprintln!(
+                        "shutterd: transition mode '{}' includes unimplemented transitions ({}); falling back to crossfade",
+                        self.mode,
+                        newly_warned.join(", ")
+                    );
+                }
+                (TransitionKind::Crossfade, self.duration_ms, self.easing)
+            }
+            "random_all" => {
+                if warned.insert("random_all".to_string()) {
+                    eprintln!(
+                        "shutterd: transition mode 'random_all' is not implemented yet; falling back to crossfade"
+                    );
+                }
+                (TransitionKind::Crossfade, self.duration_ms, self.easing)
+            }
             other => {
                 if warned.insert(other.to_string()) {
                     eprintln!(
-                        "shutterd: transition '{other}' is not implemented yet; falling back to crossfade"
+                        "shutterd: transition mode '{other}' is not implemented yet; falling back to crossfade"
                     );
                 }
                 (TransitionKind::Crossfade, self.duration_ms, self.easing)
@@ -200,6 +242,12 @@ pub struct ShutterConfig {
     pub schedules: Vec<ScheduleRule>,
 }
 
+impl ShutterConfig {
+    pub fn has_enabled_schedules(&self) -> bool {
+        self.schedules.iter().any(|r| r.enabled)
+    }
+}
+
 impl Default for ShutterConfig {
     fn default() -> Self {
         Self {
@@ -241,8 +289,10 @@ impl LocalClock {
     pub fn now() -> Self {
         let mut now: libc::time_t = 0;
         let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-        // SAFETY: `now` and `tm` are valid stack locals for libc `time` / `localtime_r`.
+        // SAFETY: `tzset` refreshes timezone rules (e.g. TZ/localtime changes); `now` and `tm`
+        // are valid stack locals for libc `time` / `localtime_r`.
         unsafe {
+            libc::tzset();
             libc::time(&mut now);
             libc::localtime_r(&now, &mut tm);
         }
@@ -605,6 +655,8 @@ pub fn seconds_until_next_schedule_change(rules: &[ScheduleRule], now: LocalCloc
 }
 
 /// Match monitor override by connector name first, then logical WxH, then physical WxH.
+/// Matches Plasma `main.qml:36-45`: if a higher-priority entry exists (e.g. connector) and is
+/// disabled, it masks lower-priority resolution entries and falls back to global settings.
 pub fn find_monitor_override<'a>(
     config: &'a ShutterConfig,
     connector: &str,
@@ -618,18 +670,12 @@ pub fn find_monitor_override<'a>(
         if key.is_empty() {
             continue;
         }
-        if let Some(ov) = config.monitors.get(key)
-            && ov.enabled
-        {
-            return Some(ov);
-        }
-        // Also allow matching against `monitor_key` field if map key differs.
-        if let Some(ov) = config
+        let found = config
             .monitors
-            .values()
-            .find(|ov| ov.enabled && ov.monitor_key == key)
-        {
-            return Some(ov);
+            .get(key)
+            .or_else(|| config.monitors.values().find(|ov| ov.monitor_key == key));
+        if let Some(ov) = found {
+            return ov.enabled.then_some(ov);
         }
     }
     None
@@ -719,9 +765,9 @@ pub fn list_media_files(folder: &Path, media_kind: &str) -> Vec<PathBuf> {
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
         let allowed = match media_kind {
-            "animated" => ANIMATED_IMAGE_EXTS.contains(&ext.as_str()),
-            "images" | "all" => STATIC_IMAGE_EXTS.contains(&ext.as_str()),
-            _ => STATIC_IMAGE_EXTS.contains(&ext.as_str()),
+            "images" => STILL_IMAGE_EXTS.contains(&ext.as_str()),
+            "animated" => GIF_EXTS.contains(&ext.as_str()),
+            _ => STILL_IMAGE_EXTS.contains(&ext.as_str()) || GIF_EXTS.contains(&ext.as_str()),
         };
         if allowed {
             out.push(path);
@@ -965,7 +1011,7 @@ mod tests {
     }
 
     #[test]
-    fn monitor_override_prefers_connector_over_resolution() {
+    fn monitor_override_prefers_connector_and_disabled_connector_masks_resolution() {
         let raw = r#"{
             "folder_path": "/global",
             "monitors": {
@@ -979,12 +1025,18 @@ mod tests {
         assert_eq!(p1.folder_path, PathBuf::from("/by-connector"));
         assert_eq!(p1.interval_minutes, 5);
 
+        // Disabled connector entry masks enabled resolution entry (matches Plasma main.qml:36-45).
         let p2 = resolve_monitor_policy(&cfg, "DP-2", (1920, 1200), (1920, 1200), 12 * 60);
-        assert_eq!(p2.folder_path, PathBuf::from("/by-res"));
-        assert_eq!(p2.interval_minutes, 10);
+        assert_eq!(p2.folder_path, PathBuf::from("/global"));
+        assert_eq!(p2.interval_minutes, DEFAULT_INTERVAL_MINUTES);
 
-        let p3 = resolve_monitor_policy(&cfg, "HDMI-1", (2560, 1440), (2560, 1440), 12 * 60);
-        assert_eq!(p3.folder_path, PathBuf::from("/global"));
+        // Unlisted connector falls back to enabled resolution entry.
+        let p3 = resolve_monitor_policy(&cfg, "DP-3", (1920, 1200), (1920, 1200), 12 * 60);
+        assert_eq!(p3.folder_path, PathBuf::from("/by-res"));
+        assert_eq!(p3.interval_minutes, 10);
+
+        let p4 = resolve_monitor_policy(&cfg, "HDMI-1", (2560, 1440), (2560, 1440), 12 * 60);
+        assert_eq!(p4.folder_path, PathBuf::from("/global"));
     }
 
     #[test]
@@ -1033,10 +1085,24 @@ mod tests {
             ..TransitionConfig::default()
         };
         assert_eq!(cut.resolve(&mut warned).0, TransitionKind::Cut);
+
+        // Finding 12: cycle_pool starting with "crossfade" must still record & warn for unsupported items.
+        let mut pool_warned = HashSet::new();
+        let cycle = TransitionConfig {
+            kind_name: "crossfade".into(),
+            duration_ms: 650,
+            easing: Easing::InOutCubic,
+            mode: "cycle_pool".into(),
+            pool: vec!["crossfade".into(), "wipe_right".into(), "slide_left".into()],
+        };
+        assert_eq!(cycle.resolve(&mut pool_warned).0, TransitionKind::Crossfade);
+        assert!(pool_warned.contains("wipe_right"));
+        assert!(pool_warned.contains("slide_left"));
+        assert!(!pool_warned.contains("crossfade"));
     }
 
     #[test]
-    fn glob_and_playlist_filtering_match_patterns() {
+    fn glob_and_playlist_filtering_match_patterns_and_media_kind() {
         assert!(glob_match("dark*", "dark_forest.png"));
         assert!(glob_match("wall_?.jpg", "wall_1.jpg"));
         assert!(!glob_match("wall_?.jpg", "wall_12.jpg"));
@@ -1053,12 +1119,12 @@ mod tests {
         ] {
             fs::write(dir.join(name), b"x").expect("write");
         }
-        let policy = EffectivePolicy {
+        let mk_policy = |media_kind: &str| EffectivePolicy {
             folder_path: dir.clone(),
             playlist: Some(Playlist {
                 name: "Night".into(),
                 folder_path: String::new(),
-                media_kind: "images".into(),
+                media_kind: media_kind.into(),
                 include_pattern: "dark*, anim".into(),
                 files: Vec::new(),
             }),
@@ -1068,12 +1134,26 @@ mod tests {
             transition: TransitionConfig::default(),
             fallback_image: None,
         };
-        let found = candidates_for_policy(&policy);
-        let names: Vec<String> = found
-            .iter()
-            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .collect();
+        let names_of = |found: Vec<PathBuf>| -> Vec<String> {
+            found
+                .iter()
+                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .collect()
+        };
+
+        // Finding 8: "images" must exclude .gif; "animated" includes .gif; "all" includes both.
+        assert_eq!(
+            names_of(candidates_for_policy(&mk_policy("images"))),
+            vec!["dark_01.png"]
+        );
+        assert_eq!(
+            names_of(candidates_for_policy(&mk_policy("animated"))),
+            vec!["anim.gif"]
+        );
+        assert_eq!(
+            names_of(candidates_for_policy(&mk_policy("all"))),
+            vec!["anim.gif", "dark_01.png"]
+        );
         let _ = fs::remove_dir_all(&dir);
-        assert_eq!(names, vec!["anim.gif", "dark_01.png"]);
     }
 }

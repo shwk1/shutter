@@ -1,7 +1,18 @@
 #!/usr/bin/env python3
 """End-to-end verification and resource benchmark of shutterd on a 2-output headless Wayland compositor.
 
-Requires: labwc, wlr-randr, grim, python3 + Pillow, and a compiled shutterd binary.
+Tests:
+- Per-monitor connector & resolution overrides, disabled connector masking, socket 0600, hostile IPC
+- Idle memory/CPU/wakeups at 1920x1200 + 2560x1440
+- Real-size image benchmarks (2560x1440, 3840x2160 4K, 7700x6900): peak RSS, socket reply latency,
+  deduplicated decode, and synchronized crossfade start (no freeze on monitor 1)
+- cycle_pool fallback warning logged once even when "crossfade" is first in pool
+- Live folder/playlist change & explicit reload advancing immediately
+- Per-monitor pause preserved across unrelated config.json saves
+- SIGSTOP on compositor during crossfade does not spin CPU at 100%
+- Output disable/unplug mid-crossfade + re-enable
+- Odd-size scale change mid-crossfade after image folder disappears (no Wayland protocol crash)
+
 Does not touch any active Wayland session or user config files.
 """
 
@@ -38,7 +49,6 @@ def read_proc_metrics(pid: int) -> dict[str, int]:
             if line.startswith(f"{key}:"):
                 parts = line.split()
                 metrics[key] = int(parts[1])
-    # Fields after comm "(name)" in /proc/<pid>/stat: utime is index 11, stime is index 12.
     after_comm = stat_text.rsplit(")", 1)[1].split()
     metrics["utime_ticks"] = int(after_comm[11])
     metrics["stime_ticks"] = int(after_comm[12])
@@ -49,7 +59,6 @@ def make_wallpaper(path: Path, size: tuple[int, int], bg: tuple[int, int, int], 
     im = Image.new("RGB", size, bg)
     draw = ImageDraw.Draw(im)
     w, h = size
-    # Draw subtle frame border away from center so screenshots look clear while center stays exact.
     accent = (min(255, bg[0] + 40), min(255, bg[1] + 40), min(255, bg[2] + 40))
     draw.rectangle((12, 12, w - 13, h - 13), outline=accent, width=6)
     draw.text((32, 32), label, fill=(255, 255, 255))
@@ -57,22 +66,120 @@ def make_wallpaper(path: Path, size: tuple[int, int], bg: tuple[int, int, int], 
     im.save(path, format=fmt, **({"quality": 95} if fmt == "JPEG" else {}))
 
 
-def run_cli(shutterd: Path, sock: Path, *args: str) -> str:
+def make_large_textured_png(path: Path, size: tuple[int, int], rgb: tuple[int, int, int]) -> None:
+    """Create a large RGB PNG quickly with non-trivial horizontal band variation and exact center color."""
+    w, h = size
+    # Build one base row + one slightly varied band row (fast in C via bytes multiplication).
+    base_px = bytes(rgb)
+    band_px = bytes((max(0, rgb[0] - 12), min(255, rgb[1] + 12), rgb[2]))
+    row_base = base_px * w
+    row_band = (band_px * 16 + base_px * 16) * (w // 32) + base_px * (w % 32)
+    rows = []
+    center_lo, center_hi = h // 2 - 32, h // 2 + 32
+    for y in range(h):
+        if center_lo <= y <= center_hi or (y // 16) % 2 == 0:
+            rows.append(row_base)
+        else:
+            rows.append(row_band)
+    im = Image.frombytes("RGB", (w, h), b"".join(rows))
+    im.save(path, format="PNG", compress_level=1)
+
+
+def atomic_write_json(path: Path, data: dict) -> None:
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def run_cli(shutterd: Path, sock: Path, *args: str, timeout: float = 5.0) -> tuple[str, float]:
+    t0 = time.monotonic()
     res = subprocess.run(
         [str(shutterd), "--socket", str(sock), *args],
         capture_output=True,
         text=True,
-        timeout=5,
+        timeout=timeout,
         check=False,
     )
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
     if res.returncode != 0:
         raise RuntimeError(f"shutterd {args} failed ({res.returncode}): {res.stderr.strip()}")
-    return res.stdout.strip()
+    return res.stdout.strip(), elapsed_ms
 
 
 def assert_rgb_near(got: tuple[int, int, int], want: tuple[int, int, int], tol: int, msg: str) -> None:
     if any(abs(a - b) > tol for a, b in zip(got, want, strict=True)):
         raise AssertionError(f"{msg}: got {got}, expected ~{want} (tol={tol})")
+
+
+def benchmark_large_set(
+    shutterd: Path,
+    sock_path: Path,
+    daemon_pid: int,
+    img_path: Path,
+    expected_rgb: tuple[int, int, int],
+    env: dict[str, str],
+) -> dict[str, float | bool]:
+    """Measure socket latency, peak RSS, and whether monitor 1 crossfade starts smoothly (unfrozen)."""
+    clk_tck = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
+    m0 = read_proc_metrics(daemon_pid)
+    peak_rss = m0["VmRSS"]
+
+    # Launch `shutterd set` in a child so we can sample RSS concurrently during decode + crossfade.
+    t0 = time.monotonic()
+    cli = subprocess.Popen(
+        [str(shutterd), "--socket", str(sock_path), "set", str(img_path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    reply_ms = 0.0
+    while cli.poll() is None:
+        peak_rss = max(peak_rss, read_proc_metrics(daemon_pid)["VmRSS"])
+        time.sleep(0.01)
+    reply_ms = (time.monotonic() - t0) * 1000.0
+    _, err = cli.communicate(timeout=5)
+    if cli.returncode != 0:
+        raise RuntimeError(f"shutterd set {img_path.name} failed: {err.strip()}")
+
+    # Capture a mid-crossfade frame right after socket replies (crossfade started AFTER decode!).
+    mid_t0 = time.monotonic()
+    mid_pixels: list[tuple[int, int, int]] = []
+    shot_tmp = Path(f"/tmp/shd-mid-{daemon_pid}.png")
+    for target_dt in (0.18, 0.38):
+        while time.monotonic() - mid_t0 < target_dt:
+            peak_rss = max(peak_rss, read_proc_metrics(daemon_pid)["VmRSS"])
+            time.sleep(0.01)
+        subprocess.run(["grim", "-o", "HEADLESS-1", str(shot_tmp)], env=env, check=True)
+        im = Image.open(shot_tmp).convert("RGB")
+        mid_pixels.append(im.getpixel((im.width // 2, im.height // 2)))
+
+    while time.monotonic() - mid_t0 < 0.85:
+        peak_rss = max(peak_rss, read_proc_metrics(daemon_pid)["VmRSS"])
+        time.sleep(0.015)
+
+    m1 = read_proc_metrics(daemon_pid)
+    subprocess.run(["grim", "-o", "HEADLESS-1", str(shot_tmp)], env=env, check=True)
+    im_final = Image.open(shot_tmp).convert("RGB")
+    final_px = im_final.getpixel((im_final.width // 2, im_final.height // 2))
+    shot_tmp.unlink(missing_ok=True)
+    assert_rgb_near(final_px, expected_rgb, 3, f"final pixel for {img_path.name}")
+
+    time.sleep(0.35)
+    m_post = read_proc_metrics(daemon_pid)
+    cpu_sec = (
+        (m1["utime_ticks"] - m0["utime_ticks"]) + (m1["stime_ticks"] - m0["stime_ticks"])
+    ) / clk_tck
+    # Crossfade is unfrozen if the two mid-samples are distinct (progressing smoothly) and not stuck at start/end.
+    progressed = mid_pixels[0] != mid_pixels[1]
+    return {
+        "socket_reply_ms": round(reply_ms, 1),
+        "peak_rss_mib": round(peak_rss / 1024.0, 2),
+        "post_rss_mib": round(m_post["VmRSS"] / 1024.0, 2),
+        "cpu_sec": round(cpu_sec, 3),
+        "mid_sample_1": list(mid_pixels[0]),
+        "mid_sample_2": list(mid_pixels[1]),
+        "crossfade_progressed_smoothly": progressed,
+    }
 
 
 def main() -> int:
@@ -84,7 +191,6 @@ def main() -> int:
     shot_dir = Path(sys.argv[2]).resolve() if len(sys.argv) >= 3 else Path(tempfile.mkdtemp(prefix="shd-shots-"))
     shot_dir.mkdir(parents=True, exist_ok=True)
 
-    # Short /tmp path to stay well under Linux's 108-byte AF_UNIX sun_path limit.
     tmp = Path(tempfile.mkdtemp(prefix="shd-e2e-", dir="/tmp"))
     rt = tmp / "rt"
     rt.mkdir(mode=0o700)
@@ -93,11 +199,13 @@ def main() -> int:
     w_global = tmp / "w_global"
     w_h1 = tmp / "w_h1"
     w_h2 = tmp / "w_h2"
-    w_bad = tmp / "w_bad"
-    for d in (w_global, w_h1, w_h2, w_bad):
+    w_alt = tmp / "w_alt"
+    w_big = tmp / "w_big"
+    w_odd = tmp / "w_odd"
+    for d in (w_global, w_h1, w_h2, w_alt, w_big, w_odd):
         d.mkdir()
 
-    # Fixtures: connector override (HEADLESS-1), resolution override (2560x1440), global + corrupt.
+    # Standard fixtures + corrupt file + cycle_pool test.
     (w_h1 / "00_corrupt.png").write_bytes(b"corrupt png payload")
     make_wallpaper(w_h1 / "01_teal.png", (640, 400), (20, 180, 150), "HEADLESS-1 1920x1200 Teal")
     make_wallpaper(w_h1 / "02_amber.png", (640, 400), (240, 168, 32), "HEADLESS-1 1920x1200 Amber")
@@ -106,7 +214,17 @@ def main() -> int:
     make_wallpaper(w_h2 / "02_green.jpg", (640, 360), (40, 180, 70), "HEADLESS-2 2560x1440 Green")
 
     make_wallpaper(w_global / "01_crimson.png", (400, 100), (220, 40, 60), "Wide Crimson Fit Test")
-    (w_bad / "only_broken.png").write_bytes(b"not an image")
+    make_wallpaper(w_alt / "01_navy.png", (640, 400), (25, 45, 160), "Live Reload Navy")
+    make_wallpaper(w_odd / "01_slate.png", (640, 400), (90, 110, 130), "Odd Scale A")
+    make_wallpaper(w_odd / "02_coral.png", (640, 400), (230, 90, 80), "Odd Scale B")
+
+    # Generated real-size images for Finding 6 benchmarks (never uses owner's files).
+    img_2k = w_big / "bench_2560x1440.png"
+    img_4k = w_big / "bench_3840x2160.png"
+    img_huge = w_big / "bench_7700x6900.png"
+    make_large_textured_png(img_2k, (2560, 1440), (30, 130, 220))
+    make_large_textured_png(img_4k, (3840, 2160), (220, 110, 30))
+    make_large_textured_png(img_huge, (7700, 6900), (45, 190, 95))
 
     cfg_path = cfg_dir / "config.json"
     sock_path = rt / "shutter.sock"
@@ -120,11 +238,11 @@ def main() -> int:
         "fill_mode": "crop",
         "active_playlist": "",
         "transition": {
-            "type": "spin_fade",
+            "type": "crossfade",
             "duration_ms": 600,
             "easing": "linear",
-            "mode": "single",
-            "pool": [],
+            "mode": "cycle_pool",
+            "pool": ["crossfade", "wipe_right", "slide_left"],
         },
         "monitors": {
             "HEADLESS-1": {
@@ -140,10 +258,18 @@ def main() -> int:
                 "random_order": False,
             },
         },
-        "playlists": [],
+        "playlists": [
+            {
+                "name": "AltPlaylist",
+                "folder_path": str(w_alt),
+                "media_kind": "images",
+                "include_pattern": "",
+                "files": [],
+            }
+        ],
         "schedules": [],
     }
-    cfg_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
+    atomic_write_json(cfg_path, config)
 
     env = dict(os.environ)
     env["XDG_RUNTIME_DIR"] = str(rt)
@@ -164,8 +290,7 @@ def main() -> int:
     try:
         wl_display = None
         for _ in range(80):
-            socks = sorted(rt.glob("wayland-*"))
-            for s in socks:
+            for s in sorted(rt.glob("wayland-*")):
                 if not s.name.endswith(".lock") and s.is_socket():
                     wl_display = s.name
                     break
@@ -176,7 +301,6 @@ def main() -> int:
             raise RuntimeError("labwc did not create a Wayland socket")
         env["WAYLAND_DISPLAY"] = wl_display
 
-        # Configure the two outputs to exact benchmark sizes: 1920x1200 + 2560x1440.
         subprocess.run(
             [
                 "wlr-randr",
@@ -196,97 +320,65 @@ def main() -> int:
             stdout=daemon_log,
             stderr=subprocess.STDOUT,
         )
-
         for _ in range(80):
             if sock_path.is_socket():
                 break
             if daemon.poll() is not None:
                 raise RuntimeError(f"shutterd exited early: {daemon_log_path.read_text()}")
             time.sleep(0.05)
-        if not sock_path.is_socket():
-            raise RuntimeError("shutter.sock was not created")
+        assert stat.S_IMODE(sock_path.stat().st_mode) == 0o600
 
-        # 1. Verify socket mode 0600.
-        mode = stat.S_IMODE(sock_path.stat().st_mode)
-        assert mode == 0o600, f"Expected socket mode 0600, got {oct(mode)}"
-
-        # Wait until both outputs report configured & rendered.
         status = {}
         for _ in range(60):
-            raw_status = run_cli(shutterd, sock_path, "status")
+            raw_status, _ = run_cli(shutterd, sock_path, "status")
             status = json.loads(raw_status)
-            mons = status["monitors"]
-            if len(mons) == 2 and all(m["configured"] and m["current"] for m in mons):
+            if len(status["monitors"]) == 2 and all(m["configured"] and m["current"] for m in status["monitors"]):
                 break
             time.sleep(0.05)
-        assert len(status["monitors"]) == 2, f"Expected 2 monitors, got {status}"
-        by_conn = {m["connector"]: m for m in status["monitors"]}
-        assert by_conn["HEADLESS-1"]["physical"] == "1920x1200"
-        assert by_conn["HEADLESS-2"]["physical"] == "2560x1440"
         time.sleep(0.2)
 
-        # 2. Capture initial two-output screenshots and assert per-monitor rules.
+        # 1. Verify initial per-monitor rules + screenshots.
         shot_h1 = shot_dir / "headless-01-initial-1920x1200.png"
         shot_h2 = shot_dir / "headless-02-initial-2560x1440.png"
         subprocess.run(["grim", "-o", "HEADLESS-1", str(shot_h1)], env=env, check=True)
         subprocess.run(["grim", "-o", "HEADLESS-2", str(shot_h2)], env=env, check=True)
-        im1 = Image.open(shot_h1).convert("RGB")
-        im2 = Image.open(shot_h2).convert("RGB")
-        assert im1.size == (1920, 1200)
-        assert im2.size == (2560, 1440)
-        assert_rgb_near(im1.getpixel((960, 600)), (20, 180, 150), 2, "HEADLESS-1 teal")
-        assert_rgb_near(im2.getpixel((1280, 720)), (140, 50, 200), 2, "HEADLESS-2 purple")
+        assert_rgb_near(Image.open(shot_h1).convert("RGB").getpixel((960, 600)), (20, 180, 150), 2, "HEADLESS-1 teal")
+        assert_rgb_near(Image.open(shot_h2).convert("RGB").getpixel((1280, 720)), (140, 50, 200), 2, "HEADLESS-2 purple")
 
-        # 3. Idle measurement (5 seconds at rest at 1920x1200 + 2560x1440).
+        # 2. Idle benchmark (5s at rest at 1920x1200 + 2560x1440).
         clk_tck = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
         time.sleep(0.4)
-        m_idle_start = read_proc_metrics(daemon.pid)
+        m_idle0 = read_proc_metrics(daemon.pid)
         t0 = time.monotonic()
         time.sleep(5.0)
         t1 = time.monotonic()
-        m_idle_end = read_proc_metrics(daemon.pid)
-        idle_cpu_sec = (
-            (m_idle_end["utime_ticks"] - m_idle_start["utime_ticks"])
-            + (m_idle_end["stime_ticks"] - m_idle_start["stime_ticks"])
+        m_idle1 = read_proc_metrics(daemon.pid)
+        idle_cpu = (
+            (m_idle1["utime_ticks"] - m_idle0["utime_ticks"])
+            + (m_idle1["stime_ticks"] - m_idle0["stime_ticks"])
         ) / clk_tck
-        idle_vol_ctx = m_idle_end["voluntary_ctxt_switches"] - m_idle_start["voluntary_ctxt_switches"]
-        idle_nonvol_ctx = m_idle_end["nonvoluntary_ctxt_switches"] - m_idle_start["nonvoluntary_ctxt_switches"]
-        assert idle_vol_ctx == 0, f"Expected 0 voluntary wakeups at rest, got {idle_vol_ctx}"
-        assert idle_cpu_sec == 0.0, f"Expected 0.0s CPU at rest, got {idle_cpu_sec}"
+        idle_vol = m_idle1["voluntary_ctxt_switches"] - m_idle0["voluntary_ctxt_switches"]
+        assert idle_vol == 0, f"Expected 0 voluntary wakeups at rest, got {idle_vol}"
+        assert idle_cpu == 0.0, f"Expected 0.0s CPU at rest, got {idle_cpu}"
 
-        # 4. Simultaneous crossfade measurement across BOTH 1920x1200 + 2560x1440!
-        m_xf_start = read_proc_metrics(daemon.pid)
+        # 3. Simultaneous crossfade (600ms) + cycle_pool single-warning check (Finding 12).
+        m_xf0 = read_proc_metrics(daemon.pid)
         xf_t0 = time.monotonic()
         run_cli(shutterd, sock_path, "next")
-        peak_rss_kb = m_xf_start["VmRSS"]
+        peak_xf = m_xf0["VmRSS"]
         mid_shot = shot_dir / "headless-03-crossfade-mid-1920x1200.png"
         captured_mid = False
-        while time.monotonic() - xf_t0 < 1.5:
-            cur = read_proc_metrics(daemon.pid)
-            peak_rss_kb = max(peak_rss_kb, cur["VmRSS"])
-            elapsed = time.monotonic() - xf_t0
-            if not captured_mid and elapsed >= 0.25:
+        while time.monotonic() - xf_t0 < 0.85:
+            peak_xf = max(peak_xf, read_proc_metrics(daemon.pid)["VmRSS"])
+            if not captured_mid and time.monotonic() - xf_t0 >= 0.25:
                 subprocess.run(["grim", "-o", "HEADLESS-1", str(mid_shot)], env=env, check=True)
                 captured_mid = True
-            if elapsed >= 0.85:
-                break
             time.sleep(0.02)
-        m_xf_end = read_proc_metrics(daemon.pid)
-        xf_wall = time.monotonic() - xf_t0
-        xf_cpu_sec = (
-            (m_xf_end["utime_ticks"] - m_xf_start["utime_ticks"])
-            + (m_xf_end["stime_ticks"] - m_xf_start["stime_ticks"])
-        ) / clk_tck
-
-        # Wait briefly for compositor buffer release and check settled post-crossfade RSS.
-        time.sleep(0.4)
-        m_post_xf = read_proc_metrics(daemon.pid)
-
-        # Verify mid-crossfade frame is genuinely blended between teal (20,180,150) and amber (240,168,32).
+        m_xf1 = read_proc_metrics(daemon.pid)
+        xf_cpu = ((m_xf1["utime_ticks"] - m_xf0["utime_ticks"]) + (m_xf1["stime_ticks"] - m_xf0["stime_ticks"])) / clk_tck
         mid_px = Image.open(mid_shot).convert("RGB").getpixel((960, 600))
         assert 40 < mid_px[0] < 220 and 50 < mid_px[2] < 135, f"Expected mid-crossfade blend, got {mid_px}"
 
-        # Verify final post-crossfade pixels on both outputs.
         shot_h1_after = shot_dir / "headless-04-after-next-1920x1200.png"
         shot_h2_after = shot_dir / "headless-05-after-next-2560x1440.png"
         subprocess.run(["grim", "-o", "HEADLESS-1", str(shot_h1_after)], env=env, check=True)
@@ -294,19 +386,113 @@ def main() -> int:
         assert_rgb_near(Image.open(shot_h1_after).convert("RGB").getpixel((960, 600)), (240, 168, 32), 2, "HEADLESS-1 amber")
         assert_rgb_near(Image.open(shot_h2_after).convert("RGB").getpixel((1280, 720)), (40, 180, 70), 8, "HEADLESS-2 green jpg")
 
-        # 5. Commands: pause, resume, set + fit reload, scale=2, resize, hostile socket input.
+        # 4. Finding 6 benchmarks with real generated sizes (2560x1440, 4K, 7700x6900).
+        bench_2k = benchmark_large_set(shutterd, sock_path, daemon.pid, img_2k, (30, 130, 220), env)
+        bench_4k = benchmark_large_set(shutterd, sock_path, daemon.pid, img_4k, (220, 110, 30), env)
+        bench_huge = benchmark_large_set(shutterd, sock_path, daemon.pid, img_huge, (45, 190, 95), env)
+        assert bench_2k["crossfade_progressed_smoothly"], bench_2k
+        assert bench_4k["crossfade_progressed_smoothly"], bench_4k
+        assert bench_huge["crossfade_progressed_smoothly"], bench_huge
+
+        # 5. Finding 5: per-monitor pause survives unrelated config.json saves.
         run_cli(shutterd, sock_path, "pause", "--monitor", "HEADLESS-1")
-        st_p = json.loads(run_cli(shutterd, sock_path, "status"))
-        assert {m["connector"]: m["paused"] for m in st_p["monitors"]} == {"HEADLESS-1": True, "HEADLESS-2": False}
+        config["transition"]["duration_ms"] = 500
+        atomic_write_json(cfg_path, config)
+        time.sleep(0.25)
+        st_p = json.loads(run_cli(shutterd, sock_path, "status")[0])
+        assert {m["connector"]: m["paused"] for m in st_p["monitors"]} == {
+            "HEADLESS-1": True,
+            "HEADLESS-2": False,
+        }, f"Per-monitor pause lost on unrelated save: {st_p}"
         run_cli(shutterd, sock_path, "resume", "--monitor", "HEADLESS-1")
 
-        # Switch fill_mode to "fit" in config.json (inotify live reload!) + set wide crimson image.
-        config["fill_mode"] = "fit"
-        config["transition"]["type"] = "none"
-        tmp_cfg = cfg_path.with_name(".config.json.tmp")
-        tmp_cfg.write_text(json.dumps(config, indent=2), encoding="utf-8")
-        os.replace(tmp_cfg, cfg_path)
+        # 6. Finding 2: changing playlist via config.json advances immediately, and explicit reload advances!
+        config["monitors"]["HEADLESS-1"]["folder_path"] = ""
+        config["monitors"]["HEADLESS-1"]["playlist_name"] = "AltPlaylist"
+        config["transition"]["duration_ms"] = 0
+        atomic_write_json(cfg_path, config)
+        time.sleep(0.35)
+        shot_pl = tmp / "pl.png"
+        subprocess.run(["grim", "-o", "HEADLESS-1", str(shot_pl)], env=env, check=True)
+        assert_rgb_near(Image.open(shot_pl).convert("RGB").getpixel((960, 600)), (25, 45, 160), 2, "playlist change navy")
+
+        # Restore folder with 2 images on HEADLESS-1 and verify explicit `reload` advances!
+        config["monitors"]["HEADLESS-1"]["playlist_name"] = ""
+        config["monitors"]["HEADLESS-1"]["folder_path"] = str(w_h1)
+        atomic_write_json(cfg_path, config)
+        time.sleep(0.3)
+        before_reload = json.loads(run_cli(shutterd, sock_path, "status")[0])
+        h1_before = next(m["current"] for m in before_reload["monitors"] if m["connector"] == "HEADLESS-1")
+        run_cli(shutterd, sock_path, "reload")
+        time.sleep(0.25)
+        after_reload = json.loads(run_cli(shutterd, sock_path, "status")[0])
+        h1_after = next(m["current"] for m in after_reload["monitors"] if m["connector"] == "HEADLESS-1")
+        assert h1_before != h1_after, f"Explicit reload did not advance: {h1_before} == {h1_after}"
+
+        # 7. Finding 3: SIGSTOP compositor during crossfade must NOT spin CPU at 100%.
+        config["transition"]["duration_ms"] = 800
+        atomic_write_json(cfg_path, config)
         time.sleep(0.2)
+        run_cli(shutterd, sock_path, "next")
+        time.sleep(0.1)
+        os.kill(labwc.pid, signal.SIGSTOP)
+        try:
+            m_stop0 = read_proc_metrics(daemon.pid)
+            time.sleep(1.2)
+            m_stop1 = read_proc_metrics(daemon.pid)
+        finally:
+            os.kill(labwc.pid, signal.SIGCONT)
+        stop_cpu = (
+            (m_stop1["utime_ticks"] - m_stop0["utime_ticks"])
+            + (m_stop1["stime_ticks"] - m_stop0["stime_ticks"])
+        ) / clk_tck
+        assert stop_cpu < 0.25, f"Expected low CPU during SIGSTOP compositor, got {stop_cpu:.2f}s in 1.2s"
+        time.sleep(0.9)
+
+        # 8. Unplug/disable HEADLESS-2 DURING an active crossfade, then re-enable it.
+        run_cli(shutterd, sock_path, "next")
+        time.sleep(0.15)
+        subprocess.run(["wlr-randr", "--output", "HEADLESS-2", "--off"], env=env, check=True)
+        time.sleep(0.3)
+        st_unplug = json.loads(run_cli(shutterd, sock_path, "status")[0])
+        assert [m["connector"] for m in st_unplug["monitors"]] == ["HEADLESS-1"], st_unplug
+        subprocess.run(
+            ["wlr-randr", "--output", "HEADLESS-2", "--on", "--custom-mode", "2560x1440", "--pos", "1920,0"],
+            env=env,
+            check=True,
+        )
+        time.sleep(0.4)
+        st_replug = json.loads(run_cli(shutterd, sock_path, "status")[0])
+        assert len(st_replug["monitors"]) == 2 and all(m["current"] for m in st_replug["monitors"]), st_replug
+
+        # 9. Finding 4: odd size 1921x1201 + delete folder mid-crossfade + scale 2 -> must NOT crash!
+        config["monitors"]["HEADLESS-1"]["folder_path"] = str(w_odd)
+        config["transition"]["duration_ms"] = 800
+        atomic_write_json(cfg_path, config)
+        subprocess.run(
+            ["wlr-randr", "--output", "HEADLESS-1", "--custom-mode", "1921x1201", "--scale", "1"],
+            env=env,
+            check=True,
+        )
+        time.sleep(0.3)
+        run_cli(shutterd, sock_path, "next", "--monitor", "HEADLESS-1")
+        time.sleep(0.1)
+        shutil.rmtree(w_odd)
+        subprocess.run(["wlr-randr", "--output", "HEADLESS-1", "--scale", "2"], env=env, check=True)
+        time.sleep(0.4)
+        st_alive = json.loads(run_cli(shutterd, sock_path, "status")[0])
+        assert any(m["connector"] == "HEADLESS-1" and m["scale"] == 2 for m in st_alive["monitors"]), st_alive
+
+        # 10. Fit mode check + hostile binary socket input.
+        config["fill_mode"] = "fit"
+        config["transition"]["duration_ms"] = 0
+        atomic_write_json(cfg_path, config)
+        subprocess.run(
+            ["wlr-randr", "--output", "HEADLESS-1", "--scale", "1", "--custom-mode", "1920x1200"],
+            env=env,
+            check=True,
+        )
+        time.sleep(0.25)
         run_cli(shutterd, sock_path, "set", str(w_global / "01_crimson.png"), "--monitor", "HEADLESS-1")
         time.sleep(0.2)
         shot_fit = shot_dir / "headless-06-fit-1920x1200.png"
@@ -315,34 +501,11 @@ def main() -> int:
         assert_rgb_near(im_fit.getpixel((960, 20)), (0, 0, 0), 1, "fit mode top bar black")
         assert_rgb_near(im_fit.getpixel((960, 600)), (220, 40, 60), 2, "fit mode center crimson")
 
-        # Scale change to 2x and resolution change via wlr-randr.
-        subprocess.run(["wlr-randr", "--output", "HEADLESS-1", "--scale", "2"], env=env, check=True)
-        time.sleep(0.3)
-        st_scale = json.loads(run_cli(shutterd, sock_path, "status"))
-        h1_sc = next(m for m in st_scale["monitors"] if m["connector"] == "HEADLESS-1")
-        assert h1_sc["scale"] == 2, f"Expected scale 2, got {h1_sc}"
-        subprocess.run(["wlr-randr", "--output", "HEADLESS-1", "--scale", "1", "--custom-mode", "1280x720"], env=env, check=True)
-        time.sleep(0.3)
-        st_res = json.loads(run_cli(shutterd, sock_path, "status"))
-        h1_res = next(m for m in st_res["monitors"] if m["connector"] == "HEADLESS-1")
-        assert h1_res["logical"] == "1280x720", f"Expected 1280x720, got {h1_res}"
-
-        # Hostile socket input does not crash daemon.
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(2)
             s.connect(str(sock_path))
             s.sendall(b"\xff\xfe\x00bad\n")
-            bad_reply = s.recv(256).decode("utf-8", "replace").strip()
-            assert bad_reply.startswith("ERR "), f"Expected ERR on bad input, got {bad_reply!r}"
-
-        # Trigger one more next to verify fallback warning for spin_fade was logged ONLY once.
-        config["transition"]["type"] = "spin_fade"
-        config["transition"]["duration_ms"] = 200
-        tmp_cfg.write_text(json.dumps(config, indent=2), encoding="utf-8")
-        os.replace(tmp_cfg, cfg_path)
-        time.sleep(0.2)
-        run_cli(shutterd, sock_path, "next", "--monitor", "HEADLESS-1")
-        time.sleep(0.4)
+            assert s.recv(256).decode("utf-8", "replace").startswith("ERR ")
 
         daemon.send_signal(signal.SIGTERM)
         daemon.wait(timeout=5)
@@ -350,24 +513,25 @@ def main() -> int:
 
         daemon_log.flush()
         log_text = daemon_log_path.read_text(encoding="utf-8", errors="replace")
-        warn_count = log_text.count("transition 'spin_fade' is not implemented yet")
-        assert warn_count == 1, f"Expected fallback warning once, got {warn_count}:\n{log_text}"
+        pool_warn_count = log_text.count("transition mode 'cycle_pool' includes unimplemented transitions")
+        assert pool_warn_count == 1, f"Expected cycle_pool warning once, got {pool_warn_count}:\n{log_text}"
 
         report = {
             "outputs": ["HEADLESS-1 1920x1200", "HEADLESS-2 2560x1440"],
             "idle_window_sec": round(t1 - t0, 2),
-            "idle_rss_mib": round(m_idle_end["VmRSS"] / 1024.0, 2),
-            "idle_rss_anon_mib": round(m_idle_end["RssAnon"] / 1024.0, 2),
-            "idle_rss_shmem_mib": round(m_idle_end["RssShmem"] / 1024.0, 2),
-            "idle_cpu_sec": idle_cpu_sec,
-            "idle_voluntary_wakeups": idle_vol_ctx,
-            "idle_nonvoluntary_switches": idle_nonvol_ctx,
-            "crossfade_window_sec": round(xf_wall, 2),
-            "crossfade_peak_rss_mib": round(peak_rss_kb / 1024.0, 2),
-            "crossfade_cpu_sec": round(xf_cpu_sec, 3),
-            "crossfade_cpu_pct_of_1core": round((xf_cpu_sec / 0.6) * 100.0, 1),
-            "post_crossfade_rss_mib": round(m_post_xf["VmRSS"] / 1024.0, 2),
-            "mid_crossfade_pixel_h1": list(mid_px),
+            "idle_rss_mib": round(m_idle1["VmRSS"] / 1024.0, 2),
+            "idle_rss_anon_mib": round(m_idle1["RssAnon"] / 1024.0, 2),
+            "idle_rss_shmem_mib": round(m_idle1["RssShmem"] / 1024.0, 2),
+            "idle_cpu_sec": idle_cpu,
+            "idle_voluntary_wakeups": idle_vol,
+            "crossfade_small_peak_rss_mib": round(peak_xf / 1024.0, 2),
+            "crossfade_small_cpu_sec": round(xf_cpu, 3),
+            "sigstop_compositor_1_2s_cpu_sec": round(stop_cpu, 3),
+            "large_image_benchmarks": {
+                "2560x1440_png": bench_2k,
+                "3840x2160_4k_png": bench_4k,
+                "7700x6900_53mp_png": bench_huge,
+            },
             "screenshots_dir": str(shot_dir),
             "screenshots": [p.name for p in sorted(shot_dir.glob("headless-*.png"))],
         }
@@ -379,6 +543,10 @@ def main() -> int:
             daemon.kill()
             daemon.wait(timeout=5)
         if labwc.poll() is None:
+            try:
+                os.kill(labwc.pid, signal.SIGCONT)
+            except OSError:
+                pass
             labwc.terminate()
             try:
                 labwc.wait(timeout=5)

@@ -1,38 +1,158 @@
 //! Wayland `zwlr_layer_shell_v1` background daemon and single-threaded `poll()` event loop.
-//! Sleeps with zero wakeups while idle, paces crossfades via `wl_surface.frame`, and reloads
-//! `config.json` automatically through Linux `inotify`.
+//! Sleeps with zero wakeups while idle (or <= 1/min when enabled schedules exist), paces
+//! crossfades via `wl_surface.frame`, and reloads `config.json` automatically via Linux `inotify`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use wayland_client::backend::WaylandError;
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_output, wl_registry, wl_shm, wl_shm_pool, wl_surface,
 };
-use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum};
+use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
 use crate::config::{
-    self, Easing, EffectivePolicy, LocalClock, OrderSelector, ShutterConfig, TransitionKind,
+    self, Easing, EffectivePolicy, FillMode, LocalClock, OrderSelector, Playlist, ScheduleRule,
+    ShutterConfig, TransitionKind,
 };
 use crate::ipc::{Command, IpcServer};
-use crate::render::{blend_xrgb8888, render_wallpaper_xrgb8888};
+use crate::render::{blend_xrgb8888, decode_image_bounded, scale_to_xrgb8888};
 use crate::shm::ShmSlot;
 
 /// Safety cap for waiting on a compositor `wl_surface.frame` callback during an active crossfade.
 const FRAME_FALLBACK_TIMEOUT: Duration = Duration::from_millis(100);
+/// Maximum sleep between schedule checks when enabled schedules exist (handles suspend/resume).
+const SCHEDULE_MAX_SLEEP_SECS: u64 = 60;
+
+/// Per-batch cache: decodes each source file at most once (even across different monitor sizes)
+/// and shares scaled `Rc<Vec<u32>>` buffers when monitors match `(path, size, fill_mode)`.
+/// Dropped right after Phase 1 decode so full-resolution `DynamicImage`s never stay resident.
+#[derive(Default)]
+struct DecodeCache {
+    decoded: HashMap<PathBuf, image::DynamicImage>,
+    scaled: HashMap<(PathBuf, u32, u32, FillMode), Rc<Vec<u32>>>,
+}
+
+impl DecodeCache {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn get_or_render(
+        &mut self,
+        path: &Path,
+        dst_w: u32,
+        dst_h: u32,
+        fill_mode: FillMode,
+    ) -> Result<Rc<Vec<u32>>, String> {
+        if dst_w == 0 || dst_h == 0 {
+            return Err("target surface dimension is zero".to_string());
+        }
+        let key = (path.to_path_buf(), dst_w, dst_h, fill_mode);
+        if let Some(hit) = self.scaled.get(&key) {
+            return Ok(Rc::clone(hit));
+        }
+        if !self.decoded.contains_key(path) {
+            let img = decode_image_bounded(path)?;
+            self.decoded.insert(path.to_path_buf(), img);
+        }
+        let img = self
+            .decoded
+            .get(path)
+            .ok_or_else(|| "decoded image cache miss".to_string())?;
+        let pixels = Rc::new(scale_to_xrgb8888(img, dst_w, dst_h, fill_mode));
+        self.scaled.insert(key, Rc::clone(&pixels));
+        Ok(pixels)
+    }
+}
+
+fn decode_cached(
+    cache: &mut DecodeCache,
+    path: &Path,
+    dst_w: u32,
+    dst_h: u32,
+    fill_mode: FillMode,
+) -> Result<Rc<Vec<u32>>, String> {
+    cache.get_or_render(path, dst_w, dst_h, fill_mode)
+}
+
+fn effective_source_folder(policy: &EffectivePolicy) -> PathBuf {
+    policy
+        .playlist
+        .as_ref()
+        .filter(|p| !p.folder_path.is_empty())
+        .map(|p| config::expand_tilde(&p.folder_path))
+        .unwrap_or_else(|| policy.folder_path.clone())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MonitorSourceSnapshot {
+    folder: PathBuf,
+    playlist: Option<Playlist>,
+    fill_mode: FillMode,
+}
+
+impl MonitorSourceSnapshot {
+    fn from_policy(policy: &EffectivePolicy) -> Self {
+        Self {
+            folder: effective_source_folder(policy),
+            playlist: policy.playlist.clone(),
+            fill_mode: policy.fill_mode,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReloadAction {
+    Advance,
+    Rerender,
+    Keep,
+}
+
+fn decide_reload_action(
+    force_advance: bool,
+    has_current: bool,
+    old: &MonitorSourceSnapshot,
+    new: &MonitorSourceSnapshot,
+) -> ReloadAction {
+    if force_advance || !has_current || old.folder != new.folder || old.playlist != new.playlist {
+        ReloadAction::Advance
+    } else if old.fill_mode != new.fill_mode {
+        ReloadAction::Rerender
+    } else {
+        ReloadAction::Keep
+    }
+}
+
+fn schedule_sleep_secs(rules: &[ScheduleRule], clock: LocalClock) -> Option<u64> {
+    if !rules.iter().any(|r| r.enabled) {
+        return None;
+    }
+    let next = config::seconds_until_next_schedule_change(rules, clock);
+    Some(next.map_or(SCHEDULE_MAX_SLEEP_SECS, |s| s.min(SCHEDULE_MAX_SLEEP_SECS)))
+}
 
 struct Crossfade {
     from_slot: ShmSlot,
-    to_pixels: Vec<u32>,
+    to_pixels: Rc<Vec<u32>>,
     started_at: Instant,
     duration_ms: u32,
     easing: Easing,
     frame_pending: bool,
     last_frame_at: Instant,
+    alloc_warned: bool,
+}
+
+struct PreparedApply {
+    idx: usize,
+    path: PathBuf,
+    pixels: Rc<Vec<u32>>,
+    allow_transition: bool,
 }
 
 struct MonitorState {
@@ -57,7 +177,7 @@ struct MonitorState {
     next_slide_at: Option<Instant>,
     paused_override: Option<bool>,
     manual_pin: bool,
-    last_schedule_key: Option<String>,
+    last_schedule: Option<ScheduleRule>,
 }
 
 impl MonitorState {
@@ -85,7 +205,7 @@ impl MonitorState {
             next_slide_at: None,
             paused_override: None,
             manual_pin: false,
-            last_schedule_key: None,
+            last_schedule: None,
         }
     }
 
@@ -125,6 +245,21 @@ impl MonitorState {
         target == logical || target == physical
     }
 
+    /// Abort any active crossfade and retire/drop scratch buffers so mismatched dimensions or
+    /// scales can never be committed after a resize/scale change.
+    fn cancel_transition(&mut self) {
+        if let Some(tr) = self.transition.take()
+            && tr.from_slot.busy
+        {
+            self.retiring_slots.push(tr.from_slot);
+        }
+        for s in self.scratch_slots.drain(..) {
+            if s.busy {
+                self.retiring_slots.push(s);
+            }
+        }
+    }
+
     fn destroy_surfaces(&mut self) {
         self.transition = None;
         self.active_slot = None;
@@ -157,7 +292,6 @@ impl MonitorState {
         }
         self.retiring_slots.retain(|s| s.id != buffer_id);
         if self.transition.is_none() {
-            // Drop any idle scratch slots once the compositor releases them so idle RAM stays minimal.
             self.scratch_slots.retain(|s| s.busy);
         }
     }
@@ -173,6 +307,8 @@ impl Drop for MonitorState {
 struct DaemonState {
     config_path: PathBuf,
     config: ShutterConfig,
+    /// Last `paused` flag loaded from `config.json` (matches Plasma `main.qml:614-619`).
+    last_config_paused: bool,
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
     layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
@@ -186,9 +322,11 @@ struct DaemonState {
 
 impl DaemonState {
     fn new(config_path: PathBuf, config: ShutterConfig) -> Self {
+        let last_config_paused = config.paused;
         Self {
             config_path,
             config,
+            last_config_paused,
             compositor: None,
             shm: None,
             layer_shell: None,
@@ -252,52 +390,59 @@ impl DaemonState {
         )
     }
 
-    fn apply_image_to_monitor(
-        &mut self,
-        idx: usize,
-        path: PathBuf,
-        allow_transition: bool,
-        qh: &QueueHandle<Self>,
-    ) -> Result<(), String> {
+    fn rearm_timer(&mut self, idx: usize, now: Instant, now_mins: u16) {
+        let mins = self
+            .policy_for(&self.monitors[idx], now_mins)
+            .interval_minutes;
+        self.monitors[idx].next_slide_at = Some(now + Duration::from_secs(u64::from(mins) * 60));
+    }
+
+    fn apply_prepared_batch(&mut self, batch: Vec<PreparedApply>, qh: &QueueHandle<Self>) {
         let Some(shm) = self.shm.clone() else {
-            return Err("wl_shm not available".to_string());
+            return;
         };
-        let (buf_w, buf_h, fill_mode, transition_cfg, has_active) = {
-            let mon = &self.monitors[idx];
-            if !mon.configured {
-                return Err("monitor not configured yet".to_string());
+        let now = Instant::now();
+        let now_mins = LocalClock::now().minutes_since_midnight;
+
+        for item in batch {
+            let (buf_w, buf_h) = self.monitors[item.idx].buffer_size();
+            let transition_cfg = self
+                .policy_for(&self.monitors[item.idx], now_mins)
+                .transition;
+            let same_size_active = self.monitors[item.idx]
+                .active_slot
+                .as_ref()
+                .is_some_and(|s| s.width == buf_w && s.height == buf_h);
+
+            let (kind, duration_ms, easing) = if item.allow_transition && same_size_active {
+                transition_cfg.resolve(&mut self.warned_transitions)
+            } else {
+                (TransitionKind::Cut, 0, Easing::Linear)
+            };
+
+            let res = if kind == TransitionKind::Crossfade && duration_ms > 0 && same_size_active {
+                if let Some(old_active) = self.monitors[item.idx].active_slot.take() {
+                    self.start_crossfade(
+                        item.idx,
+                        old_active,
+                        item.path,
+                        item.pixels,
+                        duration_ms,
+                        easing,
+                        now,
+                        &shm,
+                        qh,
+                    )
+                } else {
+                    self.commit_static_frame(item.idx, item.path, &item.pixels, &shm, qh)
+                }
+            } else {
+                self.commit_static_frame(item.idx, item.path, &item.pixels, &shm, qh)
+            };
+            if let Err(e) = res {
+                eprintln!("shutterd: failed to present wallpaper: {e}");
             }
-            let (bw, bh) = mon.buffer_size();
-            let now_mins = LocalClock::now().minutes_since_midnight;
-            let policy = self.policy_for(mon, now_mins);
-            (
-                bw,
-                bh,
-                policy.fill_mode,
-                policy.transition,
-                mon.active_slot.is_some(),
-            )
-        };
-
-        let pixels = render_wallpaper_xrgb8888(&path, buf_w, buf_h, fill_mode)?;
-
-        let (kind, duration_ms, easing) = if allow_transition && has_active {
-            transition_cfg.resolve(&mut self.warned_transitions)
-        } else {
-            (TransitionKind::Cut, 0, Easing::Linear)
-        };
-
-        let same_size_active = self.monitors[idx]
-            .active_slot
-            .as_ref()
-            .is_some_and(|s| s.width == buf_w && s.height == buf_h);
-
-        if kind == TransitionKind::Crossfade && duration_ms > 0 && same_size_active {
-            self.start_crossfade(idx, path, pixels, duration_ms, easing, &shm, qh)?;
-        } else {
-            self.commit_static_frame(idx, path, &pixels, &shm, qh)?;
         }
-        Ok(())
     }
 
     fn commit_static_frame(
@@ -314,17 +459,7 @@ impl DaemonState {
         slot.pixels_mut().copy_from_slice(pixels);
 
         let mon = &mut self.monitors[idx];
-        // Cancel any in-progress crossfade and retire its buffers cleanly.
-        if let Some(tr) = mon.transition.take()
-            && tr.from_slot.busy
-        {
-            mon.retiring_slots.push(tr.from_slot);
-        }
-        for s in mon.scratch_slots.drain(..) {
-            if s.busy {
-                mon.retiring_slots.push(s);
-            }
-        }
+        mon.cancel_transition();
         if let Some(old) = mon.active_slot.take()
             && old.busy
         {
@@ -347,36 +482,30 @@ impl DaemonState {
     fn start_crossfade(
         &mut self,
         idx: usize,
+        old_active: ShmSlot,
         path: PathBuf,
-        to_pixels: Vec<u32>,
+        to_pixels: Rc<Vec<u32>>,
         duration_ms: u32,
         easing: Easing,
+        started_at: Instant,
         shm: &wl_shm::WlShm,
         qh: &QueueHandle<Self>,
     ) -> Result<(), String> {
         let (buf_w, buf_h) = self.monitors[idx].buffer_size();
 
-        // Ensure we have two scratch slots of the right size for tear-free double-buffered blending.
-        let mon = &mut self.monitors[idx];
-        let old_active = match mon.active_slot.take() {
-            Some(s) => s,
-            None => return self.commit_static_frame(idx, path, &to_pixels, shm, qh),
-        };
-        if let Some(prev_tr) = mon.transition.take()
-            && prev_tr.from_slot.busy
+        // Keep only matching-size scratch slots; retire any busy mismatched ones.
         {
-            mon.retiring_slots.push(prev_tr.from_slot);
-        }
-        // Drop mismatched-size scratch slots.
-        let mut kept = Vec::new();
-        for s in mon.scratch_slots.drain(..) {
-            if s.width == buf_w && s.height == buf_h {
-                kept.push(s);
-            } else if s.busy {
-                mon.retiring_slots.push(s);
+            let mon = &mut self.monitors[idx];
+            let mut kept = Vec::new();
+            for s in mon.scratch_slots.drain(..) {
+                if s.width == buf_w && s.height == buf_h {
+                    kept.push(s);
+                } else if s.busy {
+                    mon.retiring_slots.push(s);
+                }
             }
+            mon.scratch_slots = kept;
         }
-        mon.scratch_slots = kept;
 
         while self.monitors[idx].scratch_slots.len() < 2 {
             let id = self.alloc_buffer_id();
@@ -384,17 +513,17 @@ impl DaemonState {
             self.monitors[idx].scratch_slots.push(slot);
         }
 
-        let now = Instant::now();
         let mon = &mut self.monitors[idx];
         mon.current_path = Some(path);
         mon.transition = Some(Crossfade {
             from_slot: old_active,
             to_pixels,
-            started_at: now,
+            started_at,
             duration_ms,
             easing,
             frame_pending: false,
-            last_frame_at: now,
+            last_frame_at: started_at,
+            alloc_warned: false,
         });
 
         self.step_crossfade(idx, qh);
@@ -407,11 +536,16 @@ impl DaemonState {
             return;
         };
 
-        let (done, alpha_u32, buf_w, buf_h) = {
+        let (done, alpha_u32, buf_w, buf_h, size_ok) = {
             let mon = &self.monitors[idx];
             let Some(tr) = &mon.transition else {
                 return;
             };
+            let (bw, bh) = mon.buffer_size();
+            let expected_len = (bw as usize).saturating_mul(bh as usize);
+            let ok = tr.from_slot.width == bw
+                && tr.from_slot.height == bh
+                && tr.to_pixels.len() == expected_len;
             let elapsed_ms = now.saturating_duration_since(tr.started_at).as_secs_f64() * 1000.0;
             let raw_t = if tr.duration_ms == 0 {
                 1.0
@@ -420,20 +554,28 @@ impl DaemonState {
             };
             let eased = tr.easing.apply(raw_t);
             let alpha = (eased * 256.0).round().clamp(0.0, 256.0) as u32;
-            let (bw, bh) = mon.buffer_size();
-            (raw_t >= 1.0 || alpha >= 256, alpha, bw, bh)
+            (raw_t >= 1.0 || alpha >= 256, alpha, bw, bh, ok)
         };
 
-        // Pick a non-busy scratch slot (or allocate one if compositor holds both briefly).
+        if !size_ok {
+            // Output scale/size changed mid-transition; abort before committing mismatched geometry.
+            self.monitors[idx].cancel_transition();
+            return;
+        }
+
         let free_pos = self.monitors[idx]
             .scratch_slots
             .iter()
-            .position(|s| !s.busy);
+            .position(|s| !s.busy && s.width == buf_w && s.height == buf_h);
         let slot_idx = match free_pos {
             Some(pos) => pos,
             None => {
                 if self.monitors[idx].scratch_slots.len() >= 3 {
-                    // Compositor hasn't released any buffer yet; wait for release/frame callback.
+                    // Compositor hasn't released any buffer (e.g. SIGSTOP); back off to avoid 100% CPU spin.
+                    if let Some(tr) = &mut self.monitors[idx].transition {
+                        tr.frame_pending = true;
+                        tr.last_frame_at = now;
+                    }
                     return;
                 }
                 let id = self.alloc_buffer_id();
@@ -443,7 +585,14 @@ impl DaemonState {
                         self.monitors[idx].scratch_slots.len() - 1
                     }
                     Err(e) => {
-                        eprintln!("shutterd: failed to allocate transition slot: {e}");
+                        if let Some(tr) = &mut self.monitors[idx].transition {
+                            if !tr.alloc_warned {
+                                tr.alloc_warned = true;
+                                eprintln!("shutterd: failed to allocate transition slot: {e}");
+                            }
+                            tr.frame_pending = true;
+                            tr.last_frame_at = now;
+                        }
                         return;
                     }
                 }
@@ -451,15 +600,13 @@ impl DaemonState {
         };
 
         if done {
-            let final_slot = self.monitors[idx].scratch_slots.swap_remove(slot_idx);
-            let mut final_slot = final_slot;
+            let mut final_slot = self.monitors[idx].scratch_slots.swap_remove(slot_idx);
             let mon = &mut self.monitors[idx];
             if let Some(tr) = mon.transition.take() {
                 final_slot.pixels_mut().copy_from_slice(&tr.to_pixels);
                 if tr.from_slot.busy {
                     mon.retiring_slots.push(tr.from_slot);
                 }
-                // `tr.to_pixels` and idle `from_slot` drop immediately here!
             }
             if let Some(surface) = &mon.surface {
                 surface.set_buffer_scale(mon.scale.max(1));
@@ -469,7 +616,6 @@ impl DaemonState {
                 final_slot.busy = true;
             }
             mon.active_slot = Some(final_slot);
-            // Drop any non-busy scratch slots immediately; move busy ones to retiring_slots.
             for s in mon.scratch_slots.drain(..) {
                 if s.busy {
                     mon.retiring_slots.push(s);
@@ -501,110 +647,281 @@ impl DaemonState {
         }
     }
 
-    fn advance_monitor(&mut self, idx: usize, allow_transition: bool, qh: &QueueHandle<Self>) {
-        let now_clock = LocalClock::now();
-        let policy = self.policy_for(&self.monitors[idx], now_clock.minutes_since_midnight);
-        let interval = Duration::from_secs(u64::from(policy.interval_minutes) * 60);
-        let candidates = config::candidates_for_policy(&policy);
-
-        if candidates.is_empty() {
-            if self.warned_empty_folders.insert(policy.folder_path.clone()) {
-                eprintln!(
-                    "shutterd: no supported images found in {}",
-                    policy.folder_path.display()
-                );
-            }
-            if let Some(fb) = policy.fallback_image
-                && self.monitors[idx].current_path.as_deref() != Some(fb.as_path())
-                && let Err(e) = self.apply_image_to_monitor(idx, fb, allow_transition, qh)
-            {
-                eprintln!("shutterd: fallback image failed: {e}");
-            }
-            self.monitors[idx].next_slide_at = Some(Instant::now() + interval);
+    /// Two-phase batch advance: decode & scale for every target monitor first (deduplicating
+    /// identical `(path, size, fill_mode)` pairs), then start all transitions together.
+    fn advance_monitors(
+        &mut self,
+        indices: &[usize],
+        allow_transition: bool,
+        qh: &QueueHandle<Self>,
+    ) {
+        if indices.is_empty() {
             return;
         }
+        let now = Instant::now();
+        let now_mins = LocalClock::now().minutes_since_midnight;
+        let mut cache = DecodeCache::new();
+        let mut prepared = Vec::with_capacity(indices.len());
 
-        let order = {
-            let mon = &mut self.monitors[idx];
-            let last = mon.current_path.clone();
-            mon.selector
-                .next_attempt_order(&candidates, policy.random_order, last.as_deref())
-        };
+        for &idx in indices {
+            if !self.monitors[idx].configured {
+                continue;
+            }
+            let policy = self.policy_for(&self.monitors[idx], now_mins);
+            let (buf_w, buf_h) = self.monitors[idx].buffer_size();
+            let candidates = config::candidates_for_policy(&policy);
 
-        let mut applied = false;
-        for cand_idx in order {
-            let path = candidates[cand_idx].clone();
-            match self.apply_image_to_monitor(idx, path.clone(), allow_transition, qh) {
-                Ok(()) => {
-                    self.monitors[idx]
-                        .selector
-                        .record_chosen(cand_idx, candidates.len());
-                    applied = true;
-                    break;
-                }
-                Err(err) => {
+            if candidates.is_empty() {
+                if self.warned_empty_folders.insert(policy.folder_path.clone()) {
                     eprintln!(
-                        "shutterd: skipping unreadable image {}: {err}",
-                        path.display()
+                        "shutterd: no supported images found in {}",
+                        policy.folder_path.display()
                     );
                 }
+                if let Some(fb) = policy.fallback_image
+                    && self.monitors[idx].current_path.as_deref() != Some(fb.as_path())
+                {
+                    match decode_cached(&mut cache, &fb, buf_w, buf_h, policy.fill_mode) {
+                        Ok(pixels) => prepared.push(PreparedApply {
+                            idx,
+                            path: fb,
+                            pixels,
+                            allow_transition,
+                        }),
+                        Err(e) => eprintln!("shutterd: fallback image failed: {e}"),
+                    }
+                }
+                self.rearm_timer(idx, now, now_mins);
+                continue;
+            }
+
+            let order = {
+                let mon = &mut self.monitors[idx];
+                let last = mon.current_path.clone();
+                mon.selector
+                    .next_attempt_order(&candidates, policy.random_order, last.as_deref())
+            };
+
+            let mut applied = false;
+            for cand_idx in order {
+                let path = candidates[cand_idx].clone();
+                match decode_cached(&mut cache, &path, buf_w, buf_h, policy.fill_mode) {
+                    Ok(pixels) => {
+                        self.monitors[idx]
+                            .selector
+                            .record_chosen(cand_idx, candidates.len());
+                        prepared.push(PreparedApply {
+                            idx,
+                            path,
+                            pixels,
+                            allow_transition,
+                        });
+                        applied = true;
+                        break;
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "shutterd: skipping unreadable image {}: {err}",
+                            path.display()
+                        );
+                    }
+                }
+            }
+
+            if !applied && let Some(fb) = policy.fallback_image {
+                match decode_cached(&mut cache, &fb, buf_w, buf_h, policy.fill_mode) {
+                    Ok(pixels) => prepared.push(PreparedApply {
+                        idx,
+                        path: fb,
+                        pixels,
+                        allow_transition,
+                    }),
+                    Err(e) => eprintln!("shutterd: all candidates and fallback failed: {e}"),
+                }
+            }
+
+            self.monitors[idx].manual_pin = false;
+            self.rearm_timer(idx, now, now_mins);
+        }
+
+        // Drop full-resolution decoded sources before allocating SHM slots for Phase 2 crossfade.
+        drop(cache);
+        self.apply_prepared_batch(prepared, qh);
+    }
+
+    /// Two-phase batch `set`: decodes once across all monitors (even of different sizes), shares
+    /// scaled pixels for identical sizes, and starts all transitions together.
+    fn set_monitors(
+        &mut self,
+        indices: &[usize],
+        path: &Path,
+        qh: &QueueHandle<Self>,
+    ) -> Result<usize, String> {
+        let now = Instant::now();
+        let now_mins = LocalClock::now().minutes_since_midnight;
+        let mut cache = DecodeCache::new();
+        let mut prepared = Vec::with_capacity(indices.len());
+        let mut last_err = None;
+
+        for &idx in indices {
+            let (buf_w, buf_h) = self.monitors[idx].buffer_size();
+            let fill_mode = self.policy_for(&self.monitors[idx], now_mins).fill_mode;
+            match decode_cached(&mut cache, path, buf_w, buf_h, fill_mode) {
+                Ok(pixels) => {
+                    self.monitors[idx].manual_pin = true;
+                    self.rearm_timer(idx, now, now_mins);
+                    prepared.push(PreparedApply {
+                        idx,
+                        path: path.to_path_buf(),
+                        pixels,
+                        allow_transition: true,
+                    });
+                }
+                Err(e) => last_err = Some(e),
             }
         }
 
-        if !applied
-            && let Some(fb) = policy.fallback_image
-            && let Err(e) = self.apply_image_to_monitor(idx, fb, allow_transition, qh)
-        {
-            eprintln!("shutterd: all candidates and fallback failed: {e}");
+        let matched = prepared.len();
+        drop(cache);
+        self.apply_prepared_batch(prepared, qh);
+        if matched == 0 {
+            Err(last_err.unwrap_or_else(|| "no matching monitor".to_string()))
+        } else {
+            Ok(matched)
         }
-
-        self.monitors[idx].manual_pin = false;
-        self.monitors[idx].next_slide_at = Some(Instant::now() + interval);
     }
 
     fn rerender_current_monitor(&mut self, idx: usize, qh: &QueueHandle<Self>) {
+        // Always cancel any active crossfade first so mismatched old slots cannot be committed
+        // with the updated scale or logical size (Finding 4).
+        self.monitors[idx].cancel_transition();
+
         if let Some(cur) = self.monitors[idx].current_path.clone() {
-            if let Err(e) = self.apply_image_to_monitor(idx, cur, false, qh) {
-                eprintln!("shutterd: failed to re-render current image on resize/scale: {e}");
-                self.advance_monitor(idx, false, qh);
+            let now_mins = LocalClock::now().minutes_since_midnight;
+            let (buf_w, buf_h) = self.monitors[idx].buffer_size();
+            let fill_mode = self.policy_for(&self.monitors[idx], now_mins).fill_mode;
+            let mut cache = DecodeCache::new();
+            match decode_cached(&mut cache, &cur, buf_w, buf_h, fill_mode) {
+                Ok(pixels) => {
+                    self.apply_prepared_batch(
+                        vec![PreparedApply {
+                            idx,
+                            path: cur,
+                            pixels,
+                            allow_transition: false,
+                        }],
+                        qh,
+                    );
+                }
+                Err(e) => {
+                    eprintln!("shutterd: failed to re-render current image on resize/scale: {e}");
+                    self.advance_monitors(&[idx], false, qh);
+                }
             }
         } else {
-            self.advance_monitor(idx, false, qh);
+            self.advance_monitors(&[idx], false, qh);
         }
     }
 
-    fn reload_config(&mut self, qh: &QueueHandle<Self>) -> Result<(), String> {
-        let new_cfg = config::load_config(&self.config_path)?;
-        let fill_changed = new_cfg.fill_mode != self.config.fill_mode;
+    fn reload_config(&mut self, force_advance: bool, qh: &QueueHandle<Self>) -> Result<(), String> {
+        let mut new_cfg = config::load_config(&self.config_path)?;
+        let now = Instant::now();
+        let now_mins = LocalClock::now().minutes_since_midnight;
+
+        let old_snapshots: Vec<MonitorSourceSnapshot> = self
+            .monitors
+            .iter()
+            .map(|m| MonitorSourceSnapshot::from_policy(&self.policy_for(m, now_mins)))
+            .collect();
+
+        // Preserve runtime / per-monitor pause state unless `paused` in config.json actually changed
+        // (matches Plasma `main.qml:614-619`, Finding 5).
+        let config_paused_changed = new_cfg.paused != self.last_config_paused;
+        self.last_config_paused = new_cfg.paused;
+        if !config_paused_changed {
+            new_cfg.paused = self.config.paused;
+        }
+
         self.config = new_cfg;
         self.warned_empty_folders.clear();
 
-        let now = Instant::now();
-        let now_mins = LocalClock::now().minutes_since_midnight;
-        for i in 0..self.monitors.len() {
+        let active_sched =
+            config::resolve_active_schedule(&self.config.schedules, now_mins).cloned();
+
+        let mut to_advance = Vec::new();
+        let mut to_rerender = Vec::new();
+        for (i, old_snap) in old_snapshots.iter().enumerate() {
+            if config_paused_changed {
+                self.monitors[i].paused_override = None;
+            }
+            self.monitors[i].last_schedule = active_sched.clone();
             if !self.monitors[i].configured {
                 continue;
             }
-            let policy = self.policy_for(&self.monitors[i], now_mins);
-            let interval = Duration::from_secs(u64::from(policy.interval_minutes) * 60);
-            self.monitors[i].paused_override = None;
-            self.monitors[i].next_slide_at = Some(now + interval);
-            if fill_changed || self.monitors[i].current_path.is_none() {
-                self.rerender_current_monitor(i, qh);
+            self.rearm_timer(i, now, now_mins);
+            let new_snap =
+                MonitorSourceSnapshot::from_policy(&self.policy_for(&self.monitors[i], now_mins));
+            match decide_reload_action(
+                force_advance,
+                self.monitors[i].current_path.is_some(),
+                old_snap,
+                &new_snap,
+            ) {
+                ReloadAction::Advance => to_advance.push(i),
+                ReloadAction::Rerender => to_rerender.push(i),
+                ReloadAction::Keep => {}
             }
         }
+
+        self.advance_monitors(&to_advance, true, qh);
+        for idx in to_rerender {
+            self.rerender_current_monitor(idx, qh);
+        }
         Ok(())
+    }
+
+    fn set_paused(&mut self, monitor: &str, paused: bool) -> String {
+        let now = Instant::now();
+        let now_mins = LocalClock::now().minutes_since_midnight;
+        if monitor == "all" {
+            self.config.paused = paused;
+            for i in 0..self.monitors.len() {
+                self.monitors[i].paused_override = None;
+                if !paused {
+                    self.rearm_timer(i, now, now_mins);
+                }
+            }
+            return "OK".to_string();
+        }
+        let mut matched = 0usize;
+        for i in 0..self.monitors.len() {
+            if self.monitors[i].matches_target(monitor) {
+                self.monitors[i].paused_override = Some(paused);
+                if !paused {
+                    self.rearm_timer(i, now, now_mins);
+                }
+                matched += 1;
+            }
+        }
+        if matched == 0 {
+            format!("ERR no matching monitor '{monitor}'")
+        } else {
+            "OK".to_string()
+        }
     }
 
     fn check_timers_and_schedules(&mut self, qh: &QueueHandle<Self>) {
         let now = Instant::now();
         let clock = LocalClock::now();
+        let active_sched =
+            config::resolve_active_schedule(&self.config.schedules, clock.minutes_since_midnight)
+                .cloned();
+        let mut due_indices = Vec::new();
 
         for i in 0..self.monitors.len() {
             if !self.monitors[i].configured {
                 continue;
             }
-            // Progress active crossfade if frame callback timed out.
             if let Some(tr) = &self.monitors[i].transition {
                 if !tr.frame_pending
                     || now.saturating_duration_since(tr.last_frame_at) >= FRAME_FALLBACK_TIMEOUT
@@ -613,22 +930,16 @@ impl DaemonState {
                 }
                 continue;
             }
-
             if self.monitors[i].is_paused(self.config.paused) {
                 continue;
             }
 
-            // Detect schedule rule transitions immediately when crossing a day/night boundary.
-            let active_sched_name = config::resolve_active_schedule(
-                &self.config.schedules,
-                clock.minutes_since_midnight,
-            )
-            .map(|r| r.name.clone());
-            if active_sched_name != self.monitors[i].last_schedule_key {
-                let had_prev = self.monitors[i].last_schedule_key.is_some();
-                self.monitors[i].last_schedule_key = active_sched_name;
-                if had_prev && !self.monitors[i].manual_pin {
-                    self.advance_monitor(i, true, qh);
+            // Advance immediately whenever the active schedule rule changes, including None -> Some
+            // and transitions between two distinct rules that share a name (Finding 1).
+            if active_sched != self.monitors[i].last_schedule {
+                self.monitors[i].last_schedule = active_sched.clone();
+                if !self.monitors[i].manual_pin {
+                    due_indices.push(i);
                     continue;
                 }
             }
@@ -636,86 +947,32 @@ impl DaemonState {
             if let Some(due) = self.monitors[i].next_slide_at
                 && now >= due
             {
-                self.advance_monitor(i, true, qh);
+                due_indices.push(i);
             }
         }
+
+        self.advance_monitors(&due_indices, true, qh);
     }
 
     fn handle_command(&mut self, cmd: Command, qh: &QueueHandle<Self>) -> String {
         match cmd {
             Command::Next { monitor } => {
-                let mut matched = 0usize;
-                for i in 0..self.monitors.len() {
-                    if self.monitors[i].configured && self.monitors[i].matches_target(&monitor) {
-                        self.advance_monitor(i, true, qh);
-                        matched += 1;
-                    }
+                let targets: Vec<usize> = self
+                    .monitors
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| m.configured && m.matches_target(&monitor))
+                    .map(|(i, _)| i)
+                    .collect();
+                if targets.is_empty() && monitor != "all" {
+                    return format!("ERR no matching monitor '{monitor}'");
                 }
-                if matched == 0 && monitor != "all" {
-                    format!("ERR no matching monitor '{monitor}'")
-                } else {
-                    "OK".to_string()
-                }
+                self.advance_monitors(&targets, true, qh);
+                "OK".to_string()
             }
-            Command::Pause { monitor } => {
-                if monitor == "all" {
-                    self.config.paused = true;
-                    for mon in &mut self.monitors {
-                        mon.paused_override = None;
-                    }
-                    return "OK".to_string();
-                }
-                let mut matched = 0usize;
-                for mon in &mut self.monitors {
-                    if mon.matches_target(&monitor) {
-                        mon.paused_override = Some(true);
-                        matched += 1;
-                    }
-                }
-                if matched == 0 {
-                    format!("ERR no matching monitor '{monitor}'")
-                } else {
-                    "OK".to_string()
-                }
-            }
-            Command::Resume { monitor } => {
-                let now = Instant::now();
-                let now_mins = LocalClock::now().minutes_since_midnight;
-                if monitor == "all" {
-                    self.config.paused = false;
-                    for i in 0..self.monitors.len() {
-                        let interval = Duration::from_secs(
-                            u64::from(
-                                self.policy_for(&self.monitors[i], now_mins)
-                                    .interval_minutes,
-                            ) * 60,
-                        );
-                        self.monitors[i].paused_override = None;
-                        self.monitors[i].next_slide_at = Some(now + interval);
-                    }
-                    return "OK".to_string();
-                }
-                let mut matched = 0usize;
-                for i in 0..self.monitors.len() {
-                    if self.monitors[i].matches_target(&monitor) {
-                        let interval = Duration::from_secs(
-                            u64::from(
-                                self.policy_for(&self.monitors[i], now_mins)
-                                    .interval_minutes,
-                            ) * 60,
-                        );
-                        self.monitors[i].paused_override = Some(false);
-                        self.monitors[i].next_slide_at = Some(now + interval);
-                        matched += 1;
-                    }
-                }
-                if matched == 0 {
-                    format!("ERR no matching monitor '{monitor}'")
-                } else {
-                    "OK".to_string()
-                }
-            }
-            Command::Reload => match self.reload_config(qh) {
+            Command::Pause { monitor } => self.set_paused(&monitor, true),
+            Command::Resume { monitor } => self.set_paused(&monitor, false),
+            Command::Reload => match self.reload_config(true, qh) {
                 Ok(()) => "OK".to_string(),
                 Err(e) => format!("ERR {e}"),
             },
@@ -723,35 +980,19 @@ impl DaemonState {
                 if !path.is_file() {
                     return format!("ERR file not found: {}", path.display());
                 }
-                let mut matched = 0usize;
-                let mut last_err = None;
-                for i in 0..self.monitors.len() {
-                    if self.monitors[i].configured && self.monitors[i].matches_target(&monitor) {
-                        match self.apply_image_to_monitor(i, path.clone(), true, qh) {
-                            Ok(()) => {
-                                self.monitors[i].manual_pin = true;
-                                let now_mins = LocalClock::now().minutes_since_midnight;
-                                let interval = Duration::from_secs(
-                                    u64::from(
-                                        self.policy_for(&self.monitors[i], now_mins)
-                                            .interval_minutes,
-                                    ) * 60,
-                                );
-                                self.monitors[i].next_slide_at = Some(Instant::now() + interval);
-                                matched += 1;
-                            }
-                            Err(e) => last_err = Some(e),
-                        }
-                    }
+                let targets: Vec<usize> = self
+                    .monitors
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| m.configured && m.matches_target(&monitor))
+                    .map(|(i, _)| i)
+                    .collect();
+                if targets.is_empty() {
+                    return format!("ERR no matching monitor '{monitor}'");
                 }
-                if matched == 0 {
-                    if let Some(err) = last_err {
-                        format!("ERR {err}")
-                    } else {
-                        format!("ERR no matching monitor '{monitor}'")
-                    }
-                } else {
-                    "OK".to_string()
+                match self.set_monitors(&targets, &path, qh) {
+                    Ok(_) => "OK".to_string(),
+                    Err(e) => format!("ERR {e}"),
                 }
             }
             Command::Status => {
@@ -784,6 +1025,7 @@ impl DaemonState {
     }
 
     /// Compute exact `poll()` timeout in milliseconds (`-1` = sleep indefinitely until an OS event).
+    /// Caps sleep to 60 s ONLY when enabled schedules exist, so suspend/resume cannot miss rules.
     fn poll_timeout_ms(&self, ipc_deadline: Option<Instant>) -> libc::c_int {
         let now = Instant::now();
         let mut earliest: Option<Instant> = ipc_deadline;
@@ -811,11 +1053,8 @@ impl DaemonState {
         }
 
         if any_unpaused_configured
-            && !self.config.schedules.is_empty()
-            && let Some(secs) = config::seconds_until_next_schedule_change(
-                &self.config.schedules,
-                LocalClock::now(),
-            )
+            && self.config.has_enabled_schedules()
+            && let Some(secs) = schedule_sleep_secs(&self.config.schedules, LocalClock::now())
         {
             let d = now + Duration::from_secs(secs);
             earliest = Some(earliest.map_or(d, |cur| cur.min(d)));
@@ -830,6 +1069,12 @@ impl DaemonState {
         }
     }
 }
+
+delegate_noop!(DaemonState: ignore wl_compositor::WlCompositor);
+delegate_noop!(DaemonState: ignore wl_shm::WlShm);
+delegate_noop!(DaemonState: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(DaemonState: ignore wl_surface::WlSurface);
+delegate_noop!(DaemonState: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
 
 impl Dispatch<wl_registry::WlRegistry, ()> for DaemonState {
     fn event(
@@ -885,42 +1130,6 @@ impl Dispatch<wl_registry::WlRegistry, ()> for DaemonState {
     }
 }
 
-impl Dispatch<wl_compositor::WlCompositor, ()> for DaemonState {
-    fn event(
-        _: &mut Self,
-        _: &wl_compositor::WlCompositor,
-        _: wl_compositor::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<wl_shm::WlShm, ()> for DaemonState {
-    fn event(
-        _: &mut Self,
-        _: &wl_shm::WlShm,
-        _: wl_shm::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<wl_shm_pool::WlShmPool, ()> for DaemonState {
-    fn event(
-        _: &mut Self,
-        _: &wl_shm_pool::WlShmPool,
-        _: wl_shm_pool::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
 impl Dispatch<wl_buffer::WlBuffer, u64> for DaemonState {
     fn event(
         state: &mut Self,
@@ -935,18 +1144,6 @@ impl Dispatch<wl_buffer::WlBuffer, u64> for DaemonState {
                 mon.release_buffer(*buffer_id);
             }
         }
-    }
-}
-
-impl Dispatch<wl_surface::WlSurface, ()> for DaemonState {
-    fn event(
-        _: &mut Self,
-        _: &wl_surface::WlSurface,
-        _: wl_surface::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
     }
 }
 
@@ -1024,18 +1221,6 @@ impl Dispatch<wl_output::WlOutput, u32> for DaemonState {
     }
 }
 
-impl Dispatch<zwlr_layer_shell_v1::ZwlrLayerShellV1, ()> for DaemonState {
-    fn event(
-        _: &mut Self,
-        _: &zwlr_layer_shell_v1::ZwlrLayerShellV1,
-        _: zwlr_layer_shell_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
 impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, u32> for DaemonState {
     fn event(
         state: &mut Self,
@@ -1071,12 +1256,12 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, u32> for DaemonState {
 
                 if !prev_configured {
                     let clock = LocalClock::now();
-                    state.monitors[idx].last_schedule_key = config::resolve_active_schedule(
+                    state.monitors[idx].last_schedule = config::resolve_active_schedule(
                         &state.config.schedules,
                         clock.minutes_since_midnight,
                     )
-                    .map(|r| r.name.clone());
-                    state.advance_monitor(idx, false, qh);
+                    .cloned();
+                    state.advance_monitors(&[idx], false, qh);
                 } else if size_changed {
                     state.rerender_current_monitor(idx, qh);
                 }
@@ -1311,11 +1496,151 @@ pub fn run_daemon(config_path: PathBuf, socket_path: PathBuf) -> Result<(), Stri
             && poll_rc > 0
             && (fds[iidx].revents & libc::POLLIN) != 0
             && drain_inotify(ifd.as_raw_fd(), &config_filename)
-            && let Err(e) = state.reload_config(&qh)
+            && let Err(e) = state.reload_config(false, &qh)
         {
             eprintln!("shutterd: live config reload failed: {e}");
         }
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reload_decision_advances_on_force_folder_or_playlist_change() {
+        let base = MonitorSourceSnapshot {
+            folder: PathBuf::from("/walls/a"),
+            playlist: None,
+            fill_mode: FillMode::Crop,
+        };
+        assert_eq!(
+            decide_reload_action(false, true, &base, &base),
+            ReloadAction::Keep
+        );
+        assert_eq!(
+            decide_reload_action(true, true, &base, &base),
+            ReloadAction::Advance
+        );
+        assert_eq!(
+            decide_reload_action(false, false, &base, &base),
+            ReloadAction::Advance
+        );
+
+        let diff_folder = MonitorSourceSnapshot {
+            folder: PathBuf::from("/walls/b"),
+            ..base.clone()
+        };
+        assert_eq!(
+            decide_reload_action(false, true, &base, &diff_folder),
+            ReloadAction::Advance
+        );
+
+        let diff_pl = MonitorSourceSnapshot {
+            playlist: Some(Playlist {
+                name: "Night".into(),
+                folder_path: String::new(),
+                media_kind: "images".into(),
+                include_pattern: String::new(),
+                files: Vec::new(),
+            }),
+            ..base.clone()
+        };
+        assert_eq!(
+            decide_reload_action(false, true, &base, &diff_pl),
+            ReloadAction::Advance
+        );
+
+        let diff_fill = MonitorSourceSnapshot {
+            fill_mode: FillMode::Fit,
+            ..base.clone()
+        };
+        assert_eq!(
+            decide_reload_action(false, true, &base, &diff_fill),
+            ReloadAction::Rerender
+        );
+    }
+
+    #[test]
+    fn schedule_sleep_caps_at_60s_only_when_enabled_rules_exist() {
+        let clock = LocalClock {
+            minutes_since_midnight: 12 * 60,
+            second: 0,
+        };
+        assert_eq!(schedule_sleep_secs(&[], clock), None);
+
+        let disabled = vec![ScheduleRule {
+            name: "Off".into(),
+            enabled: false,
+            start_minutes: 19 * 60,
+            end_minutes: 7 * 60,
+            playlist_name: String::new(),
+            folder_path: String::new(),
+        }];
+        assert_eq!(schedule_sleep_secs(&disabled, clock), None);
+
+        let enabled_far = vec![ScheduleRule {
+            name: "Night".into(),
+            enabled: true,
+            start_minutes: 19 * 60,
+            end_minutes: 7 * 60,
+            playlist_name: String::new(),
+            folder_path: String::new(),
+        }];
+        // Boundary is 7 hours away, but capped at 60 s so suspend/resume catches it within 1 min.
+        assert_eq!(schedule_sleep_secs(&enabled_far, clock), Some(60));
+
+        // Boundary 25 s away wakes at 25 s.
+        let near = LocalClock {
+            minutes_since_midnight: 18 * 60 + 59,
+            second: 35,
+        };
+        assert_eq!(schedule_sleep_secs(&enabled_far, near), Some(25));
+    }
+
+    #[test]
+    fn decode_cache_reuses_buffer_for_same_path_and_size() {
+        let dir = std::env::temp_dir().join(format!("shutterd-cache-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let img_path = dir.join("c.png");
+        let img: image::ImageBuffer<image::Rgb<u8>, Vec<u8>> =
+            image::ImageBuffer::from_pixel(16, 16, image::Rgb([10, 20, 30]));
+        img.save(&img_path).expect("save png");
+
+        let mut cache = DecodeCache::new();
+        let a = decode_cached(&mut cache, &img_path, 32, 32, FillMode::Crop).expect("first");
+        let b = decode_cached(&mut cache, &img_path, 32, 32, FillMode::Crop).expect("cached");
+        let c = decode_cached(&mut cache, &img_path, 64, 32, FillMode::Crop).expect("diff size");
+        assert!(Rc::ptr_eq(&a, &b));
+        assert!(!Rc::ptr_eq(&a, &c));
+        assert_eq!(cache.decoded.len(), 1);
+        assert_eq!(cache.scaled.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schedule_rule_equality_distinguishes_same_name_rules_and_none_to_some() {
+        let r1 = ScheduleRule {
+            name: "Horario 3".into(),
+            enabled: true,
+            start_minutes: 7 * 60,
+            end_minutes: 19 * 60,
+            playlist_name: "Day".into(),
+            folder_path: String::new(),
+        };
+        let r2 = ScheduleRule {
+            name: "Horario 3".into(),
+            enabled: true,
+            start_minutes: 19 * 60,
+            end_minutes: 7 * 60,
+            playlist_name: "Night".into(),
+            folder_path: String::new(),
+        };
+        let none: Option<ScheduleRule> = None;
+        assert_ne!(none, Some(r1.clone()));
+        assert_ne!(Some(r1), Some(r2));
+    }
 }

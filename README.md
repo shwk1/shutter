@@ -71,9 +71,14 @@ shutterd set /ruta/a/imagen.png [--monitor DP-1]
 shutterd status
 ```
 
-## Comunicación con el plugin
+**Alcance de esta primera versión de `shutterd`:**
+- **Solo imágenes fijas** (PNG, JPEG, WebP, BMP; los GIF muestran únicamente el primer fotograma y los vídeos se omiten).
+- **Solo corte (`none`) y fundido cruzado (`crossfade`)**: las demás transiciones (incluidos modos `cycle_pool`, `random_pool` o `random_all` con transiciones no implementadas) hacen fallback a `crossfade` y avisan una vez en el log.
+- El entorno de desarrollo de Rust vive separado en `nix develop .#daemon` para que abrir la GUI (`./shutter.sh`) no exija descargar el compilador de Rust.
 
-Shutter no ejecuta ningún daemon propio. Intercambia estado mediante dos archivos que el plugin observa con `inotify`:
+## Comunicación con el plugin (KDE Plasma)
+
+En KDE Plasma, Shutter no ejecuta ningún daemon propio. Intercambia estado mediante dos archivos que el plugin observa con `inotify`:
 
 - `~/.config/shutter/config.json`: configuración persistente.
 - `~/.config/shutter/command.json`: órdenes en vivo (`next`, `pause`, `resume`, `reload`).

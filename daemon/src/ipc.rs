@@ -1,10 +1,10 @@
 //! User-private (`0600`) Unix socket IPC server and client for `shutterd`.
 //! Enforces message size cap, per-client timeouts, and non-blocking event-loop polling.
 
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -61,31 +61,16 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
     let rest = parts.next().map(str::trim_start).unwrap_or("");
 
     match verb {
-        "next" => {
+        "next" | "pause" | "resume" => {
             let monitor = if rest.is_empty() { "all" } else { rest };
             if !is_valid_monitor_token(monitor) {
                 return Err("invalid monitor key".to_string());
             }
-            Ok(Command::Next {
-                monitor: monitor.to_string(),
-            })
-        }
-        "pause" => {
-            let monitor = if rest.is_empty() { "all" } else { rest };
-            if !is_valid_monitor_token(monitor) {
-                return Err("invalid monitor key".to_string());
-            }
-            Ok(Command::Pause {
-                monitor: monitor.to_string(),
-            })
-        }
-        "resume" => {
-            let monitor = if rest.is_empty() { "all" } else { rest };
-            if !is_valid_monitor_token(monitor) {
-                return Err("invalid monitor key".to_string());
-            }
-            Ok(Command::Resume {
-                monitor: monitor.to_string(),
+            let monitor = monitor.to_string();
+            Ok(match verb {
+                "next" => Command::Next { monitor },
+                "pause" => Command::Pause { monitor },
+                _ => Command::Resume { monitor },
             })
         }
         "reload" => {
@@ -136,37 +121,75 @@ struct PendingClient {
 }
 
 /// Non-blocking Unix socket server owned by the single-threaded daemon event loop.
+/// Holds an exclusive `flock` on `<sock>.lock` for its lifetime and tracks its own socket
+/// `(dev, ino)` so Drop never deletes another daemon's socket or a non-socket file.
 pub struct IpcServer {
     path: PathBuf,
+    sock_dev: u64,
+    sock_ino: u64,
+    _lock_file: File,
     listener: UnixListener,
     clients: Vec<PendingClient>,
 }
 
+fn lock_path_for(sock_path: &Path) -> PathBuf {
+    let mut os = sock_path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
 impl IpcServer {
-    /// Bind a user-only (`0600`) socket at `path`. Refuses to replace an active daemon socket.
+    /// Bind a user-only (`0600`) socket at `path`. Refuses to replace a live daemon or non-socket file.
     pub fn bind(path: PathBuf) -> Result<Self, String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create socket dir {}: {e}", parent.display()))?;
-        }
-
-        if path.exists() {
-            // Check whether another shutterd instance is actively listening on this path.
-            if UnixStream::connect(&path).is_ok() {
-                return Err(format!(
-                    "another shutterd instance is already listening on {}",
-                    path.display()
-                ));
-            }
-            fs::remove_file(&path)
-                .map_err(|e| format!("cannot remove stale socket {}: {e}", path.display()))?;
-        }
-
-        // Bind inside an atomic 0700 staging directory, chmod 0600, then rename into place.
-        // Avoids mutating process-global umask and guarantees no window with open permissions.
         let parent = path
             .parent()
             .ok_or_else(|| format!("socket path has no parent directory: {}", path.display()))?;
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create socket dir {}: {e}", parent.display()))?;
+
+        // Acquire an exclusive non-blocking flock for the entire daemon lifetime to serialize
+        // startup races cleanly without TOCTOU between checking and binding.
+        let lock_path = lock_path_for(&path);
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&lock_path)
+            .map_err(|e| format!("cannot open lock file {}: {e}", lock_path.display()))?;
+        // SAFETY: `lock_file` is a valid open fd for `flock`.
+        let flock_rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if flock_rc != 0 {
+            return Err(format!(
+                "another shutterd instance already holds {}",
+                lock_path.display()
+            ));
+        }
+
+        // Never delete a regular file, directory, or symlink at the socket path.
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if !meta.file_type().is_socket() {
+                    return Err(format!(
+                        "refusing to overwrite non-socket file: {}",
+                        path.display()
+                    ));
+                }
+                if UnixStream::connect(&path).is_ok() {
+                    return Err(format!(
+                        "another shutterd instance is already listening on {}",
+                        path.display()
+                    ));
+                }
+                fs::remove_file(&path)
+                    .map_err(|e| format!("cannot remove stale socket {}: {e}", path.display()))?;
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("cannot stat {}: {e}", path.display())),
+        }
+
+        // Bind inside an atomic 0700 staging directory, chmod 0600, then rename into place.
         let seq = BIND_SEQ.fetch_add(1, Ordering::Relaxed);
         let stage_dir = parent.join(format!(".shutterd-bind-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&stage_dir);
@@ -176,11 +199,13 @@ impl IpcServer {
             .map_err(|e| format!("cannot create staging dir {}: {e}", stage_dir.display()))?;
 
         let stage_sock = stage_dir.join("s.sock");
-        let bind_result = (|| -> Result<UnixListener, String> {
+        let bind_result = (|| -> Result<(UnixListener, u64, u64), String> {
             let listener = UnixListener::bind(&stage_sock)
                 .map_err(|e| format!("cannot bind socket {}: {e}", stage_sock.display()))?;
             fs::set_permissions(&stage_sock, fs::Permissions::from_mode(0o600))
                 .map_err(|e| format!("cannot chmod 0600 {}: {e}", stage_sock.display()))?;
+            let meta = fs::symlink_metadata(&stage_sock)
+                .map_err(|e| format!("cannot stat staged socket: {e}"))?;
             fs::rename(&stage_sock, &path).map_err(|e| {
                 format!(
                     "cannot publish socket {} -> {}: {e}",
@@ -188,17 +213,20 @@ impl IpcServer {
                     path.display()
                 )
             })?;
-            Ok(listener)
+            Ok((listener, meta.dev(), meta.ino()))
         })();
         let _ = fs::remove_dir_all(&stage_dir);
 
-        let listener = bind_result?;
+        let (listener, sock_dev, sock_ino) = bind_result?;
         listener
             .set_nonblocking(true)
             .map_err(|e| format!("cannot set nonblocking socket: {e}"))?;
 
         Ok(Self {
             path,
+            sock_dev,
+            sock_ino,
+            _lock_file: lock_file,
             listener,
             clients: Vec::new(),
         })
@@ -302,7 +330,13 @@ impl IpcServer {
 
 impl Drop for IpcServer {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        if let Ok(meta) = fs::symlink_metadata(&self.path)
+            && meta.file_type().is_socket()
+            && meta.dev() == self.sock_dev
+            && meta.ino() == self.sock_ino
+        {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -489,5 +523,28 @@ mod tests {
         let mut reply = String::new();
         slow.read_to_string(&mut reply).expect("read timeout reply");
         assert_eq!(reply.trim(), "ERR timeout");
+        drop(srv);
+        let _ = fs::remove_file(lock_path_for(&path));
+    }
+
+    #[test]
+    fn refuses_to_overwrite_non_socket_file_and_protects_replaced_inode() {
+        let regular = temp_sock("regular-file");
+        fs::write(&regular, b"important data").expect("write regular file");
+        let err = IpcServer::bind(regular.clone()).err().expect("must fail");
+        assert!(err.contains("non-socket"), "unexpected error: {err}");
+        assert_eq!(fs::read(&regular).expect("still intact"), b"important data");
+        let _ = fs::remove_file(&regular);
+        let _ = fs::remove_file(lock_path_for(&regular));
+
+        // Dropping server A after its socket file was replaced externally must not delete B's socket.
+        let path = temp_sock("inode-check");
+        let srv_a = IpcServer::bind(path.clone()).expect("bind A");
+        fs::remove_file(&path).expect("unlink A");
+        let _other = UnixListener::bind(&path).expect("bind replacement socket");
+        drop(srv_a);
+        assert!(path.exists(), "replacement socket must remain intact");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(lock_path_for(&path));
     }
 }

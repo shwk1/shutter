@@ -13,17 +13,8 @@ pub const MAX_IMAGE_FILE_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_IMAGE_DIMENSION: u32 = 16_384;
 pub const MAX_DECODE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Decode `path` within strict memory limits and scale it to `(dst_w, dst_h)` in `XRGB8888`.
-/// Drops the decoded source image immediately before returning so idle memory stays bounded.
-pub fn render_wallpaper_xrgb8888(
-    path: &Path,
-    dst_w: u32,
-    dst_h: u32,
-    fill_mode: FillMode,
-) -> Result<Vec<u32>, String> {
-    if dst_w == 0 || dst_h == 0 {
-        return Err("target surface dimension is zero".to_string());
-    }
+/// Decode `path` within strict memory and dimension limits.
+pub fn decode_image_bounded(path: &Path) -> Result<DynamicImage, String> {
     let meta = fs::metadata(path).map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!("not a regular file: {}", path.display()));
@@ -47,16 +38,30 @@ pub fn render_wallpaper_xrgb8888(
     limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
     reader.limits(limits);
 
-    let img = reader
+    reader
         .decode()
-        .map_err(|e| format!("decode failed for {}: {e}", path.display()))?;
-
-    Ok(scale_to_xrgb8888(img, dst_w, dst_h, fill_mode))
+        .map_err(|e| format!("decode failed for {}: {e}", path.display()))
 }
 
-/// Scale `img` into an `(dst_w * dst_h)` XRGB8888 pixel buffer using `fill_mode`.
+/// Decode `path` within strict memory limits and scale it to `(dst_w, dst_h)` in `XRGB8888`.
+/// Drops the decoded source image immediately before returning so idle memory stays bounded.
+#[cfg(test)]
+pub fn render_wallpaper_xrgb8888(
+    path: &Path,
+    dst_w: u32,
+    dst_h: u32,
+    fill_mode: FillMode,
+) -> Result<Vec<u32>, String> {
+    if dst_w == 0 || dst_h == 0 {
+        return Err("target surface dimension is zero".to_string());
+    }
+    let img = decode_image_bounded(path)?;
+    Ok(scale_to_xrgb8888(&img, dst_w, dst_h, fill_mode))
+}
+
+/// Scale `img` into a `(dst_w * dst_h)` XRGB8888 pixel buffer using `fill_mode`.
 pub fn scale_to_xrgb8888(
-    img: DynamicImage,
+    img: &DynamicImage,
     dst_w: u32,
     dst_h: u32,
     fill_mode: FillMode,
@@ -67,13 +72,11 @@ pub fn scale_to_xrgb8888(
 
     match fill_mode {
         FillMode::Stretch => {
-            let resized = img
-                .resize_exact(dst_w, dst_h, FilterType::Triangle)
-                .to_rgba8();
+            let resized = image::imageops::resize(img, dst_w, dst_h, FilterType::Triangle);
             blit_rgba_to_xrgb(resized.as_raw(), dst_w, dst_h, &mut out, dst_w, 0, 0);
         }
         FillMode::Crop => {
-            // Center-crop the source to match destination aspect ratio before resizing once.
+            // Zero-copy center-crop view avoids duplicating multi-hundred-MB huge sources before resize.
             let src_ratio = u64::from(src_w) * u64::from(dst_h);
             let dst_ratio = u64::from(dst_w) * u64::from(src_h);
             let (crop_x, crop_y, crop_w, crop_h) = if src_ratio > dst_ratio {
@@ -87,10 +90,8 @@ pub fn scale_to_xrgb8888(
             } else {
                 (0, 0, src_w, src_h)
             };
-            let cropped = img.crop_imm(crop_x, crop_y, crop_w, crop_h);
-            let resized = cropped
-                .resize_exact(dst_w, dst_h, FilterType::Triangle)
-                .to_rgba8();
+            let cropped = image::imageops::crop_imm(img, crop_x, crop_y, crop_w, crop_h);
+            let resized = image::imageops::resize(&*cropped, dst_w, dst_h, FilterType::Triangle);
             blit_rgba_to_xrgb(resized.as_raw(), dst_w, dst_h, &mut out, dst_w, 0, 0);
         }
         FillMode::Fit => {
@@ -101,9 +102,7 @@ pub fn scale_to_xrgb8888(
             let fit_h = ((f64::from(src_h) * scale).round() as u32).clamp(1, dst_h);
             let off_x = (dst_w - fit_w) / 2;
             let off_y = (dst_h - fit_h) / 2;
-            let resized = img
-                .resize_exact(fit_w, fit_h, FilterType::Triangle)
-                .to_rgba8();
+            let resized = image::imageops::resize(img, fit_w, fit_h, FilterType::Triangle);
             blit_rgba_to_xrgb(
                 resized.as_raw(),
                 fit_w,
@@ -185,7 +184,7 @@ mod tests {
         // Wide 20x10 red image fitted into 20x20 canvas -> top/bottom bars must be black.
         let img: ImageBuffer<Rgb<u8>, Vec<u8>> =
             ImageBuffer::from_pixel(20, 10, Rgb([220, 30, 40]));
-        let buf = scale_to_xrgb8888(DynamicImage::ImageRgb8(img), 20, 20, FillMode::Fit);
+        let buf = scale_to_xrgb8888(&DynamicImage::ImageRgb8(img), 20, 20, FillMode::Fit);
         assert_eq!(buf[0], 0xFF00_0000);
         assert_eq!(buf[10 * 20 + 10], 0xFFDC_1E28);
         assert_eq!(buf[19 * 20 + 10], 0xFF00_0000);
@@ -207,7 +206,7 @@ mod tests {
                 img.put_pixel(x, y, px);
             }
         }
-        let buf = scale_to_xrgb8888(DynamicImage::ImageRgb8(img), 20, 20, FillMode::Crop);
+        let buf = scale_to_xrgb8888(&DynamicImage::ImageRgb8(img), 20, 20, FillMode::Crop);
         assert_eq!(buf[10 * 20 + 10], 0xFFF0_1414);
         assert_eq!(buf[0], 0xFFF0_1414);
     }
