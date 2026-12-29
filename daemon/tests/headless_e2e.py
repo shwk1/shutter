@@ -527,6 +527,106 @@ def main() -> int:
             s.sendall(b"\xff\xfe\x00bad\n")
             assert s.recv(256).decode("utf-8", "replace").startswith("ERR ")
 
+        # 11. Postponed reload must not undo immediate set / pause / resume commands.
+        config["monitors"]["HEADLESS-1"]["folder_path"] = str(w_h2)
+        atomic_write_json(cfg_path, config)
+        run_cli(shutterd, sock_path, "set", str(w_global / "01_crimson.png"), "--monitor", "HEADLESS-1")
+        time.sleep(0.15)
+        st_set = json.loads(run_cli(shutterd, sock_path, "status")[0])
+        h1_set = next(m["current"] for m in st_set["monitors"] if m["connector"] == "HEADLESS-1")
+        assert h1_set and h1_set.endswith("01_crimson.png"), f"Postponed reload overwrote set: {h1_set}"
+
+        config["paused"] = True
+        atomic_write_json(cfg_path, config)
+        run_cli(shutterd, sock_path, "resume", "--monitor", "HEADLESS-1")
+        time.sleep(0.15)
+        st_res = {m["connector"]: m["paused"] for m in json.loads(run_cli(shutterd, sock_path, "status")[0])["monitors"]}
+        assert st_res == {"HEADLESS-1": False, "HEADLESS-2": True}, f"Postponed reload undid resume: {st_res}"
+
+        config["paused"] = False
+        atomic_write_json(cfg_path, config)
+        run_cli(shutterd, sock_path, "pause", "--monitor", "HEADLESS-1")
+        time.sleep(0.15)
+        st_pau = {m["connector"]: m["paused"] for m in json.loads(run_cli(shutterd, sock_path, "status")[0])["monitors"]}
+        assert st_pau == {"HEADLESS-1": True, "HEADLESS-2": False}, f"Postponed reload undid pause: {st_pau}"
+        run_cli(shutterd, sock_path, "resume", "--monitor", "HEADLESS-1")
+
+        # 12. Real wall-clock schedule test (fails with either 747eeda or ab68e66 call-site fault)
+        #     plus editing name/end_time of the active rule must keep the wallpaper unchanged.
+        w_sched = tmp / "w_sched"
+        w_sched.mkdir()
+        make_wallpaper(w_sched / "01_sched_a.png", (640, 400), (60, 90, 210), "Schedule A")
+        make_wallpaper(w_sched / "02_sched_b.png", (640, 400), (210, 80, 140), "Schedule B")
+        config["monitors"]["HEADLESS-1"]["folder_path"] = ""
+        config["monitors"]["HEADLESS-1"]["playlist_name"] = ""
+        config["folder_path"] = str(w_global)
+        config["random_order"] = False
+        config["paused"] = False
+        config["schedules"] = []
+        atomic_write_json(cfg_path, config)
+        time.sleep(0.15)
+        run_cli(shutterd, sock_path, "next", "--monitor", "HEADLESS-1")
+        time.sleep(0.1)
+
+        now_tm = time.localtime()
+        if now_tm.tm_sec >= 55:
+            time.sleep(60 - now_tm.tm_sec + 0.5)
+            now_tm = time.localtime()
+        start_min = (now_tm.tm_hour * 60 + now_tm.tm_min + 1) % 1440
+        end_min = (start_min + 120) % 1440
+        start_hhmm = f"{start_min // 60:02d}:{start_min % 60:02d}"
+        end_hhmm = f"{end_min // 60:02d}:{end_min % 60:02d}"
+        config["schedules"] = [
+            {
+                "name": "Night",
+                "enabled": True,
+                "start_time": start_hhmm,
+                "end_time": end_hhmm,
+                "playlist_name": "",
+                "folder_path": str(w_sched),
+            }
+        ]
+        config["paused"] = True
+        atomic_write_json(cfg_path, config)
+        time.sleep(0.15)
+
+        while True:
+            cur_tm = time.localtime()
+            cur_min = cur_tm.tm_hour * 60 + cur_tm.tm_min
+            if cur_min == start_min and cur_tm.tm_sec >= 1:
+                break
+            time.sleep(0.25)
+
+        st_still_paused = json.loads(run_cli(shutterd, sock_path, "status")[0])
+        h1_paused = next(m["current"] for m in st_still_paused["monitors"] if m["connector"] == "HEADLESS-1")
+        assert h1_paused and h1_paused.endswith("01_crimson.png"), (
+            f"Schedule fired while paused: {h1_paused}"
+        )
+
+        # GUI resume via config.json (no immediate IPC resume): must advance to 01_sched_a.png.
+        config["paused"] = False
+        atomic_write_json(cfg_path, config)
+        time.sleep(0.25)
+        st_sched = json.loads(run_cli(shutterd, sock_path, "status")[0])
+        h1_sched = next(m["current"] for m in st_sched["monitors"] if m["connector"] == "HEADLESS-1")
+        assert h1_sched and h1_sched.endswith("01_sched_a.png"), (
+            f"Schedule did not fire on resume from pause: {h1_sched}"
+        )
+
+        # Editing name or end_time while the same rule remains active must NOT change the wallpaper.
+        config["schedules"][0]["name"] = "Night edited"
+        atomic_write_json(cfg_path, config)
+        time.sleep(0.15)
+        end_min_edit = (end_min - 1) % 1440
+        config["schedules"][0]["end_time"] = f"{end_min_edit // 60:02d}:{end_min_edit % 60:02d}"
+        atomic_write_json(cfg_path, config)
+        time.sleep(0.15)
+        st_after_edit = json.loads(run_cli(shutterd, sock_path, "status")[0])
+        h1_after_edit = next(m["current"] for m in st_after_edit["monitors"] if m["connector"] == "HEADLESS-1")
+        assert h1_after_edit == h1_sched, (
+            f"Editing active schedule name/time changed wallpaper: {h1_sched} -> {h1_after_edit}"
+        )
+
         daemon.send_signal(signal.SIGTERM)
         daemon.wait(timeout=5)
         assert not sock_path.exists(), "shutter.sock was not cleaned up on SIGTERM"

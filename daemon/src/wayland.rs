@@ -153,14 +153,16 @@ fn schedule_should_advance(
     !manual_pin
 }
 
-/// Update `last_schedule` on config reload ONLY when the reload actually advances the monitor.
-/// Preserves pending schedule changes that began while paused (e.g. GUI pause -> rule starts -> GUI resume).
+/// Update `last_schedule` on config reload when the reload advances the monitor OR when the
+/// monitor was already in sync with `old_schedule` (so editing the active rule's name or hours
+/// does not change the wallpaper, while a schedule that began during pause still fires on resume).
 fn update_schedule_on_reload(
     action: ReloadAction,
     last_schedule: &mut Option<ScheduleRule>,
+    old_schedule: Option<&ScheduleRule>,
     active_schedule: Option<ScheduleRule>,
 ) {
-    if action == ReloadAction::Advance {
+    if action == ReloadAction::Advance || last_schedule.as_ref() == old_schedule {
         *last_schedule = active_schedule;
     }
 }
@@ -890,6 +892,7 @@ impl DaemonState {
             new_cfg.paused = self.config.paused;
         }
 
+        let old_sched = config::resolve_active_schedule(&self.config.schedules, now_mins).cloned();
         self.config = new_cfg;
         self.warned_empty_folders.clear();
 
@@ -922,10 +925,10 @@ impl DaemonState {
                 old_snap,
                 &new_snap,
             );
-            // Only mark the active schedule as applied when this reload actually advances (Finding A).
             update_schedule_on_reload(
                 action,
                 &mut self.monitors[i].last_schedule,
+                old_sched.as_ref(),
                 active_sched.clone(),
             );
             if skip_advance.contains(&i) {
@@ -1051,6 +1054,14 @@ impl DaemonState {
                 self.advance_monitors(&targets, true, qh);
                 "OK".to_string()
             }
+            Command::Pause { .. } | Command::Resume { .. }
+                if self.pending_config_reload.take().is_some() =>
+            {
+                if let Err(e) = self.reload_config(false, &[], qh) {
+                    eprintln!("shutterd: live config reload failed: {e}");
+                }
+                self.handle_command(cmd, qh)
+            }
             Command::Pause { monitor } => self.set_paused(&monitor, true),
             Command::Resume { monitor } => self.set_paused(&monitor, false),
             Command::Reload => {
@@ -1073,6 +1084,11 @@ impl DaemonState {
                     .collect();
                 if targets.is_empty() {
                     return format!("ERR no matching monitor '{monitor}'");
+                }
+                if self.pending_config_reload.take().is_some()
+                    && let Err(e) = self.reload_config(false, &targets, qh)
+                {
+                    eprintln!("shutterd: live config reload failed: {e}");
                 }
                 match self.set_monitors(&targets, &path, qh) {
                     Ok(_) => "OK".to_string(),
@@ -1798,20 +1814,48 @@ mod tests {
         assert_eq!(last, Some(night.clone()));
 
         // Finding A (ab68e66 fault): GUI pause -> night rule begins -> GUI resume saves config.json
-        // with ReloadAction::Keep. last_schedule must NOT be overwritten on Keep so the next tick
-        // advances to the night rule immediately!
+        // with ReloadAction::Keep. Here old_sched is already `night` while paused_last is `day`, so
+        // last_schedule must NOT be overwritten on Keep and the next tick advances immediately.
         let mut paused_last: Option<ScheduleRule> = Some(day.clone());
-        update_schedule_on_reload(ReloadAction::Keep, &mut paused_last, Some(night.clone()));
-        assert_eq!(paused_last, Some(day));
+        update_schedule_on_reload(
+            ReloadAction::Keep,
+            &mut paused_last,
+            Some(&night),
+            Some(night.clone()),
+        );
+        assert_eq!(paused_last, Some(day.clone()));
         assert!(schedule_should_advance(
             &mut paused_last,
             Some(night.clone()),
             false
         ));
 
+        // Editing name or end_time of the currently active rule (last == old_sched) must update
+        // last_schedule on Keep so the wallpaper does NOT change on every autosave keystroke.
+        let mut edited_night = night.clone();
+        edited_night.name = "Night edited".into();
+        edited_night.end_minutes = 7 * 60 - 1;
+        let mut active_last: Option<ScheduleRule> = Some(night.clone());
+        update_schedule_on_reload(
+            ReloadAction::Keep,
+            &mut active_last,
+            Some(&night),
+            Some(edited_night.clone()),
+        );
+        assert!(!schedule_should_advance(
+            &mut active_last,
+            Some(edited_night),
+            false
+        ));
+
         // Whereas ReloadAction::Advance DOES stamp last_schedule so it doesn't double-advance.
         let mut adv_last: Option<ScheduleRule> = None;
-        update_schedule_on_reload(ReloadAction::Advance, &mut adv_last, Some(night.clone()));
+        update_schedule_on_reload(
+            ReloadAction::Advance,
+            &mut adv_last,
+            None,
+            Some(night.clone()),
+        );
         assert!(!schedule_should_advance(&mut adv_last, Some(night), false));
     }
 }
